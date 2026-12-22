@@ -1,0 +1,38 @@
+name: Daily CHRONOATLAS Stats Sync
+
+on:
+  schedule:
+    # Runs daily at 08:00 UTC (1:00 PM PKT / UTC+5) — 1 hour before Gemini's 2:00 PM Shorts schedule
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: chronoatlas-daily-stats-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Sync YouTube performance stats to Tracker sheet
+        env:
+          PYTHONUNBUFFERED: '1'
+          TOKEN_JSON: ${{ secrets.TOKEN_JSON }}
+          TRACKER_SHEET_ID: ${{ secrets.TRACKER_SHEET_ID }}
+        run: python stats_sync.py
