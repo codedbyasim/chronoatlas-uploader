@@ -1,0 +1,40 @@
+name: Daily CHRONOATLAS Upload
+
+on:
+  schedule:
+    # Runs daily at 17:30 UTC (10:30 PM PKT / UTC+5)
+    - cron: '30 17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: chronoatlas-daily-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run CHRONOATLAS uploader
+        env:
+          PYTHONUNBUFFERED: '1'
+          TOKEN_JSON: ${{ secrets.TOKEN_JSON }}
+          TRACKER_SHEET_ID: ${{ secrets.TRACKER_SHEET_ID }}
+          QUEUE_FOLDER_ID: ${{ secrets.QUEUE_FOLDER_ID }}
+          UPLOADED_FOLDER_ID: ${{ secrets.UPLOADED_FOLDER_ID }}
+        run: python uploader.py

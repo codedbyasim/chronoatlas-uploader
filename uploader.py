@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""CHRONOATLAS automated Google Drive -> YouTube documentary uploader.
+
+Workflow:
+1. Loads credentials & IDs from .env (local) or environment variables (GitHub Actions)
+   and auto-refreshes expired OAuth tokens.
+2. Reads Google Sheet range Tracker!A2:H and selects the first row where Status == "Ready".
+3. Extracts a clean YouTube title (<= 100 chars) from single- or multi-line Title cells.
+4. Queries QUEUE_FOLDER_ID (supportsAllDrives=True) and downloads the matching .mp4
+   in 10 MB chunks, plus the first matching thumbnail (.png/.jpg) as thumb.png.
+5. Uploads the video to YouTube via 10 MB resumable upload (categoryId "27",
+   privacyStatus "private", selfDeclaredMadeForKids=False) and sets the custom thumbnail.
+6. Moves the uploaded .mp4 and all matching thumbnails from QUEUE_FOLDER_ID to
+   UPLOADED_FOLDER_ID (supportsAllDrives=True).
+7. Updates Tracker!H{row} to "Uploaded (<YouTube URL>)".
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB chunks for Drive download & YouTube resumable upload
+MAX_UPLOAD_RETRIES = 6
+RETRIABLE_STATUS_CODES = {500, 502, 503, 504}
+THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+STEM_SEPARATORS = {"_", "-", " ", ".", "("}
+
+BASE_DIR = Path(__file__).resolve().parent
+LOCAL_THUMB_PATH = BASE_DIR / "thumb.png"
+
+
+@dataclass
+class Config:
+    token_info: dict[str, Any]
+    local_token_path: Path | None
+    tracker_sheet_id: str
+    queue_folder_id: str
+    uploaded_folder_id: str
+
+
+@dataclass
+class ReadyRow:
+    row_number: int
+    date: str
+    filename: str
+    topic: str
+    chosen_length: str
+    raw_title: str
+    description: str
+    raw_tags: str
+
+
+def log(message: str) -> None:
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    print(f"[{timestamp}] {message}", flush=True)
+
+
+def extract_resource_id(raw_value: str) -> str:
+    """Extracts a clean Google Sheet or Drive Folder ID even if a full URL was pasted."""
+    value = raw_value.strip().strip("\"'")
+    if value.startswith(("http://", "https://")):
+        for pattern in (
+            r"/spreadsheets/d/([a-zA-Z0-9_-]+)",
+            r"/folders/([a-zA-Z0-9_-]+)",
+            r"[?&]id=([a-zA-Z0-9_-]+)",
+        ):
+            match = re.search(pattern, value)
+            if match:
+                return match.group(1)
+    return value
+
+
+def load_config() -> Config:
+    load_dotenv()
+
+    raw_token = os.environ.get("TOKEN_JSON", "").strip()
+    tracker_sheet_id = extract_resource_id(os.environ.get("TRACKER_SHEET_ID", ""))
+    queue_folder_id = extract_resource_id(os.environ.get("QUEUE_FOLDER_ID", ""))
+    uploaded_folder_id = extract_resource_id(os.environ.get("UPLOADED_FOLDER_ID", ""))
+
+    token_info: dict[str, Any] | None = None
+    local_token_path: Path | None = None
+
+    if raw_token:
+        if raw_token.startswith("{"):
+            try:
+                token_info = json.loads(raw_token)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"TOKEN_JSON contains invalid JSON: {exc}") from exc
+        else:
+            candidate_path = Path(raw_token)
+            if not candidate_path.is_absolute():
+                candidate_path = (BASE_DIR / candidate_path).resolve()
+            if candidate_path.is_file():
+                local_token_path = candidate_path
+                token_info = json.loads(candidate_path.read_text(encoding="utf-8"))
+            else:
+                raise ValueError(
+                    "TOKEN_JSON must be the raw JSON string from token.json "
+                    "(or a valid local path to token.json)."
+                )
+    elif (BASE_DIR / "token.json").is_file():
+        local_token_path = BASE_DIR / "token.json"
+        log("TOKEN_JSON not set in environment; using local token.json.")
+        token_info = json.loads(local_token_path.read_text(encoding="utf-8"))
+
+    missing: list[str] = []
+    if token_info is None:
+        missing.append("TOKEN_JSON")
+    if not tracker_sheet_id:
+        missing.append("TRACKER_SHEET_ID")
+    if not queue_folder_id:
+        missing.append("QUEUE_FOLDER_ID")
+    if not uploaded_folder_id:
+        missing.append("UPLOADED_FOLDER_ID")
+
+    if missing:
+        raise EnvironmentError(
+            f"Missing required configuration variable(s): {', '.join(missing)}"
+        )
+
+    return Config(
+        token_info=token_info,  # type: ignore[arg-type]
+        local_token_path=local_token_path,
+        tracker_sheet_id=tracker_sheet_id,
+        queue_folder_id=queue_folder_id,
+        uploaded_folder_id=uploaded_folder_id,
+    )
+
+
+def get_credentials(config: Config) -> Credentials:
+    creds = Credentials.from_authorized_user_info(config.token_info, SCOPES)
+    if not creds.valid:
+        if creds.refresh_token:
+            log("Refreshing OAuth 2.0 access token...")
+            creds.refresh(Request())
+            if config.local_token_path and config.local_token_path.is_file():
+                config.local_token_path.write_text(creds.to_json(), encoding="utf-8")
+        else:
+            raise RuntimeError(
+                "OAuth credentials are invalid/expired and lack a refresh_token. "
+                "Run auth_once.py locally to generate a new token.json."
+            )
+    return creds
+
+
+_HEADER_ONLY_RE = re.compile(
+    r"^(?:\d+\s+)?(?:titles?|title\s+options?|options?|suggested\s+titles?)\s*:?$",
+    re.IGNORECASE,
+)
+_PREFIX_PATTERNS = (
+    # Leading bullet characters: -, *, •, ‣, ▪, –, —
+    re.compile(r"^[\-*•‣▪–—]+\s*"),
+    # "Title 1:", "Option A -", "Title #1."
+    re.compile(r"^(?:title|option)\s*#?(?:\d+|[A-Za-z])?\s*[:.)\-–—]\s*", re.IGNORECASE),
+    # Numbered prefixes: "1.", "1)", "(1)", "1:", "1 -"
+    re.compile(r"^(?:\(\d+\)|\d+[.):]|\d+\s+[\-–—:])\s*"),
+    # Lettered prefixes: "A:", "A.", "A)", "A -" (requires delimiter so "A History..." stays intact)
+    re.compile(r"^(?:[A-Za-z][.):]|[A-Za-z]\s+[\-–—:])\s+"),
+)
+
+
+def _strip_title_prefixes(line: str) -> str:
+    cleaned = line.strip()
+    for _ in range(3):
+        previous = cleaned
+        if cleaned.startswith("**") and cleaned.endswith("**") and len(cleaned) > 4:
+            cleaned = cleaned[2:-2].strip()
+        for pattern in _PREFIX_PATTERNS:
+            cleaned = pattern.sub("", cleaned).strip()
+        if (
+            len(cleaned) >= 2
+            and cleaned[0] == cleaned[-1]
+            and cleaned[0] in {'"', "'"}
+        ):
+            cleaned = cleaned[1:-1].strip()
+        if cleaned.startswith("“") and cleaned.endswith("”") and len(cleaned) >= 2:
+            cleaned = cleaned[1:-1].strip()
+        if cleaned == previous:
+            break
+    return cleaned
+
+
+def extract_clean_title(raw_title: str, fallback: str = "CHRONOATLAS Documentary") -> str:
+    """Extracts the first clean title from a single- or multi-line Title cell (<= 100 chars)."""
+    selected = ""
+    for raw_line in raw_title.splitlines():
+        candidate = raw_line.strip()
+        if not candidate or _HEADER_ONLY_RE.match(candidate):
+            continue
+        cleaned = _strip_title_prefixes(candidate)
+        if cleaned and not _HEADER_ONLY_RE.match(cleaned):
+            selected = cleaned
+            break
+
+    if not selected:
+        selected = _strip_title_prefixes(fallback) or "CHRONOATLAS Documentary"
+
+    # YouTube Data API v3 rejects raw '<' and '>' in video titles
+    selected = selected.replace("<", "").replace(">", "")
+    selected = re.sub(r"\s+", " ", selected).strip()
+
+    if len(selected) > 100:
+        truncated = selected[:100].rstrip()
+        last_space = truncated.rfind(" ")
+        if last_space >= 70:
+            truncated = truncated[:last_space].rstrip(" -:,;|")
+        selected = truncated[:100].strip()
+
+    return selected or "CHRONOATLAS Documentary"
+
+
+def sanitize_description(raw_description: str) -> str:
+    """Sanitizes description for YouTube Data API v3 (no raw '<'/'>', max 5000 chars)."""
+    cleaned = raw_description.replace("<", "‹").replace(">", "›").strip()
+    if len(cleaned) > 5000:
+        cleaned = cleaned[:5000].rstrip()
+    return cleaned
+
+
+def parse_tags(raw_tags: str) -> list[str]:
+    """Parses comma/newline-separated tags within YouTube's 500-char combined tag limit."""
+    if not raw_tags.strip():
+        return []
+
+    parts = re.split(r"[,\n;]+", raw_tags)
+    tags: list[str] = []
+    seen: set[str] = set()
+    used_chars = 0
+
+    for part in parts:
+        tag = part.strip().lstrip("#").replace("<", "").replace(">", "")
+        tag = re.sub(r"\s+", " ", tag).strip()
+        if not tag or len(tag) > 100:
+            continue
+        key = tag.lower()
+        if key in seen:
+            continue
+
+        # YouTube counts multi-word tags with +2 quote characters plus comma separators
+        tag_cost = len(tag) + (2 if " " in tag else 0) + (1 if tags else 0)
+        if used_chars + tag_cost > 480:
+            break
+
+        seen.add(key)
+        tags.append(tag)
+        used_chars += tag_cost
+
+    return tags
+
+
+def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
+    response = (
+        sheets.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range="Tracker!A2:H")
+        .execute(num_retries=3)
+    )
+    rows: list[list[Any]] = response.get("values", [])
+
+    for row_number, row in enumerate(rows, start=2):
+        padded = [str(cell) for cell in row[:8]] + [""] * max(0, 8 - len(row))
+        date_val, filename, topic, chosen_length, raw_title, description, raw_tags, status = padded
+
+        if status.strip().lower() == "ready":
+            clean_filename = Path(filename.strip()).name
+            if not clean_filename:
+                raise ValueError(
+                    f"Tracker row {row_number} has Status='Ready' but Filename (column B) is empty."
+                )
+            return ReadyRow(
+                row_number=row_number,
+                date=date_val.strip(),
+                filename=clean_filename,
+                topic=topic.strip(),
+                chosen_length=chosen_length.strip(),
+                raw_title=raw_title.strip(),
+                description=description.strip(),
+                raw_tags=raw_tags.strip(),
+            )
+
+    return None
+
+
+def list_folder_files(drive: Any, folder_id: str) -> list[dict[str, Any]]:
+    files: list[dict[str, Any]] = []
+    page_token: str | None = None
+    query = f"'{folder_id}' in parents and trashed = false"
+
+    while True:
+        response = (
+            drive.files()
+            .list(
+                q=query,
+                pageSize=1000,
+                pageToken=page_token,
+                fields="nextPageToken, files(id, name, mimeType, size, parents)",
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            .execute(num_retries=3)
+        )
+        files.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+
+    return files
+
+
+def _natural_sort_key(name: str) -> list[int | str]:
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name.lower())]
+
+
+def _matches_video_stem(candidate_stem: str, target_stem: str) -> bool:
+    cand_lower = candidate_stem.lower()
+    target_lower = target_stem.lower()
+    if cand_lower == target_lower:
+        return True
+    if cand_lower.startswith(target_lower) and len(cand_lower) > len(target_lower):
+        return cand_lower[len(target_lower)] in STEM_SEPARATORS
+    return False
+
+
+def match_video_and_thumbnails(
+    folder_files: list[dict[str, Any]], requested_filename: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Finds the matching .mp4 and all matching .png/.jpg thumbnails in QUEUE_FOLDER_ID."""
+    if requested_filename.lower().endswith(".mp4"):
+        video_stem = requested_filename[:-4]
+        expected_mp4_name = requested_filename
+    else:
+        video_stem = requested_filename
+        expected_mp4_name = f"{requested_filename}.mp4"
+
+    mp4_files = [
+        f for f in folder_files if f.get("name", "").lower().endswith(".mp4")
+    ]
+    matching_videos = [
+        f for f in mp4_files if f.get("name", "").lower() == expected_mp4_name.lower()
+    ]
+
+    if not matching_videos:
+        available_mp4s = ", ".join(sorted(f.get("name", "") for f in mp4_files)) or "<none>"
+        raise FileNotFoundError(
+            f"Could not find '{expected_mp4_name}' in QUEUE_FOLDER_ID. "
+            f"Available .mp4 files: {available_mp4s}"
+        )
+
+    video_file = matching_videos[0]
+
+    other_longer_stems = [
+        f["name"][:-4]
+        for f in mp4_files
+        if f["id"] != video_file["id"] and len(f["name"][:-4]) > len(video_stem)
+    ]
+
+    matching_thumbnails: list[dict[str, Any]] = []
+    for item in folder_files:
+        name = item.get("name", "")
+        ext = Path(name).suffix.lower()
+        if ext not in THUMBNAIL_EXTENSIONS:
+            continue
+        thumb_stem = name[: -len(ext)]
+        if not _matches_video_stem(thumb_stem, video_stem):
+            continue
+        if any(_matches_video_stem(thumb_stem, other) for other in other_longer_stems):
+            continue
+        matching_thumbnails.append(item)
+
+    matching_thumbnails.sort(
+        key=lambda f: (
+            0 if Path(f["name"]).stem.lower() == video_stem.lower() else 1,
+            _natural_sort_key(f["name"]),
+        )
+    )
+
+    return video_file, matching_thumbnails
+
+
+def download_drive_file(drive: Any, file_meta: dict[str, Any], destination: Path) -> None:
+    file_id = file_meta["id"]
+    file_name = file_meta.get("name", file_id)
+    total_bytes = int(file_meta.get("size") or 0)
+    size_mb = f" ({total_bytes / (1024 * 1024):.1f} MB)" if total_bytes else ""
+    log(f"Downloading '{file_name}'{size_mb} -> {destination.name}")
+
+    request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+    last_logged_bucket = -1
+
+    with destination.open("wb") as fh:
+        downloader = MediaIoBaseDownload(fh, request, chunksize=CHUNK_SIZE)
+        done = False
+        while not done:
+            status, done = downloader.next_chunk(num_retries=5)
+            if status:
+                pct = int(status.progress() * 100)
+                bucket = pct // 10
+                if bucket > last_logged_bucket:
+                    last_logged_bucket = bucket
+                    log(f"  Download progress ({file_name}): {pct}%")
+
+    log(f"Finished downloading '{file_name}'.")
+
+
+def upload_video_to_youtube(
+    youtube: Any,
+    video_path: Path,
+    title: str,
+    description: str,
+    tags: list[str],
+) -> str:
+    snippet: dict[str, Any] = {
+        "title": title,
+        "description": description,
+        "categoryId": "27",  # Education
+    }
+    if tags:
+        snippet["tags"] = tags
+
+    body = {
+        "snippet": snippet,
+        "status": {
+            "privacyStatus": "private",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    media = MediaFileUpload(
+        str(video_path),
+        mimetype="video/mp4",
+        chunksize=CHUNK_SIZE,
+        resumable=True,
+    )
+
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+
+    log(f"Starting YouTube 10 MB resumable upload: '{title}'")
+    response: dict[str, Any] | None = None
+    retry_count = 0
+    last_logged_bucket = -1
+
+    while response is None:
+        try:
+            status, response = request.next_chunk()
+            retry_count = 0
+            if status:
+                pct = int(status.progress() * 100)
+                bucket = pct // 10
+                if bucket > last_logged_bucket:
+                    last_logged_bucket = bucket
+                    log(f"  YouTube upload progress: {pct}%")
+        except HttpError as exc:
+            if exc.resp.status in RETRIABLE_STATUS_CODES and retry_count < MAX_UPLOAD_RETRIES:
+                retry_count += 1
+                sleep_seconds = (2**retry_count) + random.uniform(0, 1)
+                log(
+                    f"  Transient HTTP {exc.resp.status} during upload; "
+                    f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
+                )
+                time.sleep(sleep_seconds)
+            else:
+                raise
+        except OSError as exc:
+            if retry_count < MAX_UPLOAD_RETRIES:
+                retry_count += 1
+                sleep_seconds = (2**retry_count) + random.uniform(0, 1)
+                log(
+                    f"  Transient network error ({exc}); "
+                    f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
+                )
+                time.sleep(sleep_seconds)
+            else:
+                raise
+
+    video_id = response.get("id")
+    if not video_id:
+        raise RuntimeError(f"YouTube upload returned no video ID: {response}")
+
+    log(f"YouTube upload complete: https://youtu.be/{video_id}")
+    return str(video_id)
+
+
+def set_custom_thumbnail(
+    youtube: Any,
+    video_id: str,
+    thumb_path: Path,
+    source_meta: dict[str, Any],
+) -> None:
+    source_name = source_meta.get("name", "").lower()
+    source_mime = source_meta.get("mimeType", "")
+    if source_mime == "image/jpeg" or source_name.endswith((".jpg", ".jpeg")):
+        mimetype = "image/jpeg"
+    else:
+        mimetype = "image/png"
+
+    log(f"Setting custom thumbnail from '{source_meta.get('name', thumb_path.name)}'...")
+    try:
+        youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(thumb_path), mimetype=mimetype, resumable=False),
+        ).execute(num_retries=3)
+        log("Custom thumbnail applied successfully.")
+    except HttpError as exc:
+        if exc.resp.status in RETRIABLE_STATUS_CODES:
+            raise
+        # Non-retriable 4xx (e.g. >2 MB thumbnail or unverified channel phone number):
+        # warn clearly without aborting post-upload Drive move & Tracker status update.
+        log(
+            f"WARNING: Video uploaded, but custom thumbnail could not be set "
+            f"(HTTP {exc.resp.status}): {exc}"
+        )
+
+
+def move_drive_file(
+    drive: Any,
+    file_meta: dict[str, Any],
+    queue_folder_id: str,
+    uploaded_folder_id: str,
+) -> None:
+    file_id = file_meta["id"]
+    file_name = file_meta.get("name", file_id)
+    parents = file_meta.get("parents") or [queue_folder_id]
+    remove_parents = ",".join(parents)
+
+    log(f"Moving '{file_name}' -> UPLOADED_FOLDER_ID...")
+    drive.files().update(
+        fileId=file_id,
+        addParents=uploaded_folder_id,
+        removeParents=remove_parents,
+        supportsAllDrives=True,
+        fields="id, parents",
+    ).execute(num_retries=3)
+
+
+def update_tracker_status(
+    sheets: Any,
+    spreadsheet_id: str,
+    row_number: int,
+    status_value: str,
+) -> None:
+    cell_range = f"Tracker!H{row_number}"
+    log(f"Updating {cell_range} -> '{status_value}'")
+    sheets.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=cell_range,
+        valueInputOption="RAW",
+        body={"values": [[status_value]]},
+    ).execute(num_retries=3)
+
+
+def verify_authenticated_channel(youtube: Any) -> None:
+    response = youtube.channels().list(part="snippet", mine=True).execute(num_retries=3)
+    items = response.get("items", [])
+    if not items:
+        raise RuntimeError(
+            "No YouTube channel is linked to TOKEN_JSON. "
+            "Re-run auth_once.py and select the CHRONOATLAS Brand Account."
+        )
+    channel = items[0]
+    title = channel.get("snippet", {}).get("title", "<unknown>")
+    channel_id = channel.get("id", "<unknown>")
+    log(f"Authenticated YouTube channel: {title} ({channel_id})")
+
+
+def main() -> int:
+    config = load_config()
+    creds = get_credentials(config)
+
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+    sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
+
+    verify_authenticated_channel(youtube)
+
+    ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
+    if ready_row is None:
+        log("No rows with Status == 'Ready' found in Tracker!A2:H. Nothing to upload.")
+        return 0
+
+    log(
+        f"Selected Tracker row {ready_row.row_number}: "
+        f"Filename='{ready_row.filename}', Topic='{ready_row.topic}'"
+    )
+
+    fallback_title = ready_row.topic or Path(ready_row.filename).stem
+    clean_title = extract_clean_title(ready_row.raw_title, fallback=fallback_title)
+    clean_description = sanitize_description(ready_row.description)
+    tags = parse_tags(ready_row.raw_tags)
+
+    log(f"Prepared Title ({len(clean_title)} chars): {clean_title}")
+    log(f"Prepared Tags ({len(tags)}): {', '.join(tags) if tags else '<none>'}")
+
+    queue_files = list_folder_files(drive, config.queue_folder_id)
+    video_meta, matching_thumbs = match_video_and_thumbnails(queue_files, ready_row.filename)
+
+    log(
+        f"Matched video '{video_meta['name']}' and "
+        f"{len(matching_thumbs)} thumbnail(s): "
+        f"{', '.join(t['name'] for t in matching_thumbs) if matching_thumbs else '<none>'}"
+    )
+
+    local_video_path = BASE_DIR / Path(video_meta["name"]).name
+    tracker_updated = False
+
+    try:
+        download_drive_file(drive, video_meta, local_video_path)
+
+        first_thumb_meta: dict[str, Any] | None = None
+        if matching_thumbs:
+            first_thumb_meta = matching_thumbs[0]
+            download_drive_file(drive, first_thumb_meta, LOCAL_THUMB_PATH)
+
+        video_id = upload_video_to_youtube(
+            youtube=youtube,
+            video_path=local_video_path,
+            title=clean_title,
+            description=clean_description,
+            tags=tags,
+        )
+        youtube_url = f"https://youtu.be/{video_id}"
+        uploaded_status = f"Uploaded ({youtube_url})"
+
+        try:
+            if first_thumb_meta is not None and LOCAL_THUMB_PATH.is_file():
+                set_custom_thumbnail(youtube, video_id, LOCAL_THUMB_PATH, first_thumb_meta)
+
+            for file_meta in [video_meta, *matching_thumbs]:
+                move_drive_file(
+                    drive=drive,
+                    file_meta=file_meta,
+                    queue_folder_id=config.queue_folder_id,
+                    uploaded_folder_id=config.uploaded_folder_id,
+                )
+        finally:
+            # Always record the uploaded YouTube URL once videos.insert succeeds so
+            # subsequent daily runs never duplicate-upload the same documentary.
+            update_tracker_status(
+                sheets=sheets,
+                spreadsheet_id=config.tracker_sheet_id,
+                row_number=ready_row.row_number,
+                status_value=uploaded_status,
+            )
+            tracker_updated = True
+
+        log(f"Pipeline completed successfully for row {ready_row.row_number}: {youtube_url}")
+        return 0
+
+    finally:
+        for temp_path in (local_video_path, LOCAL_THUMB_PATH):
+            if temp_path.is_file():
+                try:
+                    temp_path.unlink()
+                except OSError as exc:
+                    log(f"WARNING: Could not remove temporary file {temp_path.name}: {exc}")
+        if tracker_updated:
+            log("Temporary local media files cleaned up.")
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        log(f"ERROR: {exc}")
+        raise SystemExit(1) from exc
