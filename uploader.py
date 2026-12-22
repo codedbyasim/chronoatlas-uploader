@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""CHRONOATLAS automated Google Drive -> YouTube documentary uploader.
+"""CHRONOATLAS automated Google Drive -> YouTube uploader (Long Documentaries + Shorts).
 
 Workflow:
 1. Loads credentials & IDs from .env (local) or environment variables (GitHub Actions)
    and auto-refreshes expired OAuth tokens.
-2. Reads Google Sheet range Tracker!A2:H and selects the first row where Status == "Ready".
-3. Extracts a clean YouTube title (<= 100 chars) from single- or multi-line Title cells.
+2. Reads Google Sheet range Tracker!A2:H and selects the first row where Status == "Ready"
+   (1 video per scheduled run across the 4 daily slots).
+3. Extracts a clean YouTube title (<= 100 chars) from single- or multi-line Title cells,
+   and ensures #Shorts metadata is present when uploading a Short.
 4. Queries QUEUE_FOLDER_ID (supportsAllDrives=True) and downloads the matching .mp4
    in 10 MB chunks, plus the first matching thumbnail (.png/.jpg) as thumb.png.
 5. Uploads the video to YouTube via 10 MB resumable upload (categoryId "27",
-   privacyStatus "private", selfDeclaredMadeForKids=False) and sets the custom thumbnail.
+   privacyStatus "private", selfDeclaredMadeForKids=False) and sets the custom thumbnail
+   (skipping gracefully with a warning if YouTube rejects custom thumbnails on Shorts).
 6. Moves the uploaded .mp4 and all matching thumbnails from QUEUE_FOLDER_ID to
    UPLOADED_FOLDER_ID (supportsAllDrives=True).
 7. Updates Tracker!H{row} to "Uploaded (<YouTube URL>)".
@@ -233,23 +236,38 @@ def extract_clean_title(raw_title: str, fallback: str = "CHRONOATLAS Documentary
     return selected or "CHRONOATLAS Documentary"
 
 
-def sanitize_description(raw_description: str) -> str:
+def is_short_video(chosen_length: str, filename: str) -> bool:
+    """Returns True if Chosen_Length or Filename indicates a YouTube Short."""
+    return "short" in chosen_length.lower() or "short" in filename.lower()
+
+
+def sanitize_description(raw_description: str, is_short: bool = False) -> str:
     """Sanitizes description for YouTube Data API v3 (no raw '<'/'>', max 5000 chars)."""
     cleaned = raw_description.replace("<", "‹").replace(">", "›").strip()
-    if len(cleaned) > 5000:
+    if is_short and not re.search(r"(?<!\w)#shorts\b", cleaned, re.IGNORECASE):
+        suffix = "\n\n#Shorts" if cleaned else "#Shorts"
+        max_base = 5000 - len(suffix)
+        cleaned = f"{cleaned[:max_base].rstrip()}{suffix}"
+    elif len(cleaned) > 5000:
         cleaned = cleaned[:5000].rstrip()
     return cleaned
 
 
-def parse_tags(raw_tags: str) -> list[str]:
+def parse_tags(raw_tags: str, is_short: bool = False) -> list[str]:
     """Parses comma/newline-separated tags within YouTube's 500-char combined tag limit."""
-    if not raw_tags.strip():
+    parts = [p for p in re.split(r"[,\n;]+", raw_tags) if p.strip()] if raw_tags.strip() else []
+    if is_short and not any(
+        re.sub(r"\s+", " ", p.strip().lstrip("#")).lower() == "shorts" for p in parts
+    ):
+        parts.append("Shorts")
+    if not parts:
         return []
 
-    parts = re.split(r"[,\n;]+", raw_tags)
+    # If Short, guarantee "Shorts" fits even when raw_tags exceeds the 480-char budget
     tags: list[str] = []
     seen: set[str] = set()
     used_chars = 0
+    budget = 470 if is_short else 480
 
     for part in parts:
         tag = part.strip().lstrip("#").replace("<", "").replace(">", "")
@@ -260,10 +278,11 @@ def parse_tags(raw_tags: str) -> list[str]:
         if key in seen:
             continue
 
+        effective_budget = 480 if key == "shorts" else budget
         # YouTube counts multi-word tags with +2 quote characters plus comma separators
         tag_cost = len(tag) + (2 if " " in tag else 0) + (1 if tags else 0)
-        if used_chars + tag_cost > 480:
-            break
+        if used_chars + tag_cost > effective_budget:
+            continue
 
         seen.add(key)
         tags.append(tag)
@@ -467,38 +486,42 @@ def upload_video_to_youtube(
     retry_count = 0
     last_logged_bucket = -1
 
-    while response is None:
-        try:
-            status, response = request.next_chunk()
-            retry_count = 0
-            if status:
-                pct = int(status.progress() * 100)
-                bucket = pct // 10
-                if bucket > last_logged_bucket:
-                    last_logged_bucket = bucket
-                    log(f"  YouTube upload progress: {pct}%")
-        except HttpError as exc:
-            if exc.resp.status in RETRIABLE_STATUS_CODES and retry_count < MAX_UPLOAD_RETRIES:
-                retry_count += 1
-                sleep_seconds = (2**retry_count) + random.uniform(0, 1)
-                log(
-                    f"  Transient HTTP {exc.resp.status} during upload; "
-                    f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
-                )
-                time.sleep(sleep_seconds)
-            else:
-                raise
-        except OSError as exc:
-            if retry_count < MAX_UPLOAD_RETRIES:
-                retry_count += 1
-                sleep_seconds = (2**retry_count) + random.uniform(0, 1)
-                log(
-                    f"  Transient network error ({exc}); "
-                    f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
-                )
-                time.sleep(sleep_seconds)
-            else:
-                raise
+    try:
+        while response is None:
+            try:
+                status, response = request.next_chunk()
+                retry_count = 0
+                if status:
+                    pct = int(status.progress() * 100)
+                    bucket = pct // 10
+                    if bucket > last_logged_bucket:
+                        last_logged_bucket = bucket
+                        log(f"  YouTube upload progress: {pct}%")
+            except HttpError as exc:
+                if exc.resp.status in RETRIABLE_STATUS_CODES and retry_count < MAX_UPLOAD_RETRIES:
+                    retry_count += 1
+                    sleep_seconds = (2**retry_count) + random.uniform(0, 1)
+                    log(
+                        f"  Transient HTTP {exc.resp.status} during upload; "
+                        f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
+                    )
+                    time.sleep(sleep_seconds)
+                else:
+                    raise
+            except OSError as exc:
+                if retry_count < MAX_UPLOAD_RETRIES:
+                    retry_count += 1
+                    sleep_seconds = (2**retry_count) + random.uniform(0, 1)
+                    log(
+                        f"  Transient network error ({exc}); "
+                        f"retrying ({retry_count}/{MAX_UPLOAD_RETRIES}) in {sleep_seconds:.1f}s..."
+                    )
+                    time.sleep(sleep_seconds)
+                else:
+                    raise
+    finally:
+        if getattr(media, "_fd", None) is not None:
+            media._fd.close()
 
     video_id = response.get("id")
     if not video_id:
@@ -513,6 +536,7 @@ def set_custom_thumbnail(
     video_id: str,
     thumb_path: Path,
     source_meta: dict[str, Any],
+    is_short: bool = False,
 ) -> None:
     source_name = source_meta.get("name", "").lower()
     source_mime = source_meta.get("mimeType", "")
@@ -522,13 +546,20 @@ def set_custom_thumbnail(
         mimetype = "image/png"
 
     log(f"Setting custom thumbnail from '{source_meta.get('name', thumb_path.name)}'...")
+    media = MediaFileUpload(str(thumb_path), mimetype=mimetype, resumable=False)
     try:
         youtube.thumbnails().set(
             videoId=video_id,
-            media_body=MediaFileUpload(str(thumb_path), mimetype=mimetype, resumable=False),
+            media_body=media,
         ).execute(num_retries=3)
         log("Custom thumbnail applied successfully.")
     except HttpError as exc:
+        if is_short:
+            log(
+                f"WARNING: YouTube rejected custom thumbnail on Short video "
+                f"(HTTP {exc.resp.status}); skipping thumbnails.set() gracefully: {exc}"
+            )
+            return
         if exc.resp.status in RETRIABLE_STATUS_CODES:
             raise
         # Non-retriable 4xx (e.g. >2 MB thumbnail or unverified channel phone number):
@@ -537,6 +568,9 @@ def set_custom_thumbnail(
             f"WARNING: Video uploaded, but custom thumbnail could not be set "
             f"(HTTP {exc.resp.status}): {exc}"
         )
+    finally:
+        if getattr(media, "_fd", None) is not None:
+            media._fd.close()
 
 
 def move_drive_file(
@@ -605,15 +639,18 @@ def main() -> int:
         log("No rows with Status == 'Ready' found in Tracker!A2:H. Nothing to upload.")
         return 0
 
+    is_short = is_short_video(ready_row.chosen_length, ready_row.filename)
     log(
-        f"Selected Tracker row {ready_row.row_number}: "
-        f"Filename='{ready_row.filename}', Topic='{ready_row.topic}'"
+        f"Selected Tracker row {ready_row.row_number} "
+        f"[{'SHORT' if is_short else 'LONG'}]: "
+        f"Filename='{ready_row.filename}', Chosen_Length='{ready_row.chosen_length}', "
+        f"Topic='{ready_row.topic}'"
     )
 
     fallback_title = ready_row.topic or Path(ready_row.filename).stem
     clean_title = extract_clean_title(ready_row.raw_title, fallback=fallback_title)
-    clean_description = sanitize_description(ready_row.description)
-    tags = parse_tags(ready_row.raw_tags)
+    clean_description = sanitize_description(ready_row.description, is_short=is_short)
+    tags = parse_tags(ready_row.raw_tags, is_short=is_short)
 
     log(f"Prepared Title ({len(clean_title)} chars): {clean_title}")
     log(f"Prepared Tags ({len(tags)}): {', '.join(tags) if tags else '<none>'}")
@@ -650,7 +687,13 @@ def main() -> int:
 
         try:
             if first_thumb_meta is not None and LOCAL_THUMB_PATH.is_file():
-                set_custom_thumbnail(youtube, video_id, LOCAL_THUMB_PATH, first_thumb_meta)
+                set_custom_thumbnail(
+                    youtube,
+                    video_id,
+                    LOCAL_THUMB_PATH,
+                    first_thumb_meta,
+                    is_short=is_short,
+                )
 
             for file_meta in [video_meta, *matching_thumbs]:
                 move_drive_file(
