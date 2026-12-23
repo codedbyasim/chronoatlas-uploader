@@ -4,8 +4,9 @@
 Workflow:
 1. Loads credentials & IDs from .env (local) or environment variables (GitHub Actions)
    and auto-refreshes expired OAuth tokens.
-2. Reads Google Sheet range Tracker!A2:H and selects the first row where Status == "Ready"
-   (1 video per scheduled run across the 4 daily slots).
+2. Reads Google Sheet range Tracker!A2:P and selects the first row where Status == "Ready"
+   (1 video per scheduled run across the 4 daily slots), including dedicated IG_Caption (O)
+   and FB_Caption (P) columns.
 3. Extracts a clean YouTube title (<= 100 chars) from single- or multi-line Title cells,
    and ensures #Shorts metadata is present when uploading a Short.
 4. Queries QUEUE_FOLDER_ID (supportsAllDrives=True) and downloads the matching .mp4
@@ -58,7 +59,7 @@ MAX_UPLOAD_RETRIES = 6
 RETRIABLE_STATUS_CODES = {500, 502, 503, 504}
 THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 STEM_SEPARATORS = {"_", "-", " ", ".", "("}
-META_TRACKER_HEADERS = ["IG_Status", "FB_Status"]
+META_TRACKER_HEADERS = ["IG_Status", "FB_Status", "IG_Caption", "FB_Caption"]
 YOUTUBE_THUMB_MAX_BYTES = 1_900_000  # Safely under YouTube's strict 2 MB thumbnails.set limit
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -85,6 +86,8 @@ class ReadyRow:
     raw_title: str
     description: str
     raw_tags: str
+    ig_caption: str = ""
+    fb_caption: str = ""
 
 
 def log(message: str) -> None:
@@ -306,14 +309,25 @@ def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
     response = (
         sheets.spreadsheets()
         .values()
-        .get(spreadsheetId=spreadsheet_id, range="Tracker!A2:H")
+        .get(spreadsheetId=spreadsheet_id, range="Tracker!A2:P")
         .execute(num_retries=3)
     )
     rows: list[list[Any]] = response.get("values", [])
 
     for row_number, row in enumerate(rows, start=2):
-        padded = [str(cell) for cell in row[:8]] + [""] * max(0, 8 - len(row))
-        date_val, filename, topic, chosen_length, raw_title, description, raw_tags, status = padded
+        padded = [str(cell) for cell in row[:16]] + [""] * max(0, 16 - len(row))
+        (
+            date_val,
+            filename,
+            topic,
+            chosen_length,
+            raw_title,
+            description,
+            raw_tags,
+            status,
+        ) = padded[:8]
+        ig_caption = padded[14]
+        fb_caption = padded[15]
 
         if status.strip().lower() == "ready":
             clean_filename = Path(filename.strip()).name
@@ -330,6 +344,8 @@ def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
                 raw_title=raw_title.strip(),
                 description=description.strip(),
                 raw_tags=raw_tags.strip(),
+                ig_caption=ig_caption.strip(),
+                fb_caption=fb_caption.strip(),
             )
 
     return None
@@ -738,7 +754,7 @@ def ensure_tracker_meta_headers(
     spreadsheet_id: str,
     dry_run: bool = False,
 ) -> None:
-    """Ensures Tracker tab has >= 14 columns and M1:N1 headers [IG_Status, FB_Status]."""
+    """Ensures Tracker tab has >= 16 columns and M1:P1 headers [IG_Status, FB_Status, IG_Caption, FB_Caption]."""
     meta = (
         sheets.spreadsheets()
         .get(
@@ -760,15 +776,15 @@ def ensure_tracker_meta_headers(
         raise RuntimeError(f"Could not find 'Tracker' tab in Google Sheet '{sheet_title}'.")
 
     col_count = int(tracker_props.get("gridProperties", {}).get("columnCount", 0))
-    if col_count < 14:
-        needed = 14 - col_count
+    if col_count < 16:
+        needed = 16 - col_count
         if dry_run:
             log(
                 f"Verified Google Sheet       : {sheet_title} "
-                f"([DRY-RUN] would expand 'Tracker' by {needed} column(s) for M1:N1={META_TRACKER_HEADERS})"
+                f"([DRY-RUN] would expand 'Tracker' by {needed} column(s) for M1:P1={META_TRACKER_HEADERS})"
             )
             return
-        log(f"Expanding 'Tracker' tab by {needed} column(s) to support M:N...")
+        log(f"Expanding 'Tracker' tab by {needed} column(s) to support M:P...")
         sheets.spreadsheets().batchUpdate(
             spreadsheetId=spreadsheet_id,
             body={
@@ -787,30 +803,30 @@ def ensure_tracker_meta_headers(
     header_resp = (
         sheets.spreadsheets()
         .values()
-        .get(spreadsheetId=spreadsheet_id, range="Tracker!M1:N1")
+        .get(spreadsheetId=spreadsheet_id, range="Tracker!M1:P1")
         .execute(num_retries=3)
     )
     existing_row = header_resp.get("values", [[]])[0] if header_resp.get("values") else []
-    normalized = [str(c).strip() for c in existing_row[:2]]
+    normalized = [str(c).strip() for c in existing_row[:4]]
 
     if normalized != META_TRACKER_HEADERS:
         if dry_run:
             log(
                 f"Verified Google Sheet       : {sheet_title} "
-                f"([DRY-RUN] would set Tracker!M1:N1 -> {META_TRACKER_HEADERS})"
+                f"([DRY-RUN] would set Tracker!M1:P1 -> {META_TRACKER_HEADERS})"
             )
         else:
-            log(f"Setting Tracker!M1:N1 headers -> {META_TRACKER_HEADERS}")
+            log(f"Setting Tracker!M1:P1 headers -> {META_TRACKER_HEADERS}")
             sheets.spreadsheets().values().update(
                 spreadsheetId=spreadsheet_id,
-                range="Tracker!M1:N1",
+                range="Tracker!M1:P1",
                 valueInputOption="RAW",
                 body={"values": [META_TRACKER_HEADERS]},
             ).execute(num_retries=3)
     elif dry_run:
         log(
             f"Verified Google Sheet       : {sheet_title} "
-            f"(Tracker!M1:N1 = {META_TRACKER_HEADERS})"
+            f"(Tracker!M1:P1 = {META_TRACKER_HEADERS})"
         )
 
 
@@ -857,7 +873,9 @@ def cross_post_short_to_meta(
     drive_file_id: str,
     local_video_path: Path,
     title: str,
-    raw_description: str,
+    tags: list[str] | None = None,
+    raw_ig_caption: str = "",
+    raw_fb_caption: str = "",
     thumb_meta: dict[str, Any] | None = None,
     local_thumb_jpeg_path: Path | None = None,
     queue_folder_id: str | None = None,
@@ -868,7 +886,23 @@ def cross_post_short_to_meta(
         log("WARNING: META_ACCESS_TOKEN is not set; skipping Instagram & Facebook Reels.")
         return "Skipped (No META_ACCESS_TOKEN)", "Skipped (No META_ACCESS_TOKEN)"
 
-    caption = meta_uploader.build_reel_caption(title, raw_description)
+    ig_caption = meta_uploader.build_instagram_caption(
+        ig_caption=raw_ig_caption,
+        title=title,
+        tags=tags,
+    )
+    fb_caption = meta_uploader.build_facebook_caption(
+        fb_caption=raw_fb_caption,
+        title=title,
+    )
+    log(
+        f"Prepared IG Caption ({'Tracker!O' if raw_ig_caption.strip() else 'auto-fallback'}, "
+        f"{len(ig_caption)} chars)"
+    )
+    log(
+        f"Prepared FB Caption ({'Tracker!P' if raw_fb_caption.strip() else 'auto-fallback'}, "
+        f"{len(fb_caption)} chars)"
+    )
 
     try:
         account = meta_uploader.discover_meta_accounts()
@@ -892,7 +926,7 @@ def cross_post_short_to_meta(
         ig_url = meta_uploader.upload_instagram_reel(
             drive_service=drive,
             drive_file_id=drive_file_id,
-            caption=caption,
+            caption=ig_caption,
             account=account,
             cover_drive_file_id=cover_drive_id,
             cover_is_jpeg=cover_is_jpeg,
@@ -907,7 +941,7 @@ def cross_post_short_to_meta(
     try:
         fb_url = meta_uploader.upload_facebook_reel(
             local_mp4_path=local_video_path,
-            caption=caption,
+            caption=fb_caption,
             account=account,
             local_thumb_path=local_thumb_jpeg_path,
         )
@@ -1092,7 +1126,9 @@ def main(argv: list[str] | None = None) -> int:
                     drive_file_id=video_meta["id"],
                     local_video_path=local_video_path,
                     title=clean_title,
-                    raw_description=ready_row.description,
+                    tags=tags,
+                    raw_ig_caption=ready_row.ig_caption,
+                    raw_fb_caption=ready_row.fb_caption,
                     thumb_meta=first_thumb_meta,
                     local_thumb_jpeg_path=normalized_thumb_path,
                     queue_folder_id=config.queue_folder_id,

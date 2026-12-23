@@ -101,10 +101,108 @@ def _graph_request(
         ) from exc
 
 
+_SHORTS_HASHTAG_RE = re.compile(r"(?<!\w)#(?:yt)?shorts?\b", re.IGNORECASE)
+_TIMESTAMP_LINE_RE = re.compile(
+    r"^\s*(?:[\-*•‣▪]\s*)?(?:\[|\()?\d{1,2}:\d{2}(?::\d{2})?(?:\]|\))?\s*(?:[\-–—:|]\s*|\s+).+$"
+)
+_INLINE_TIMESTAMP_RE = re.compile(r"(?:\[|\()?\b\d{1,2}:\d{2}(?::\d{2})?\b(?:\]|\))?")
+_SKIP_META_TAGS = {"shorts", "short", "ytshorts", "youtubeshorts", "youtube"}
+
+
+def strip_youtube_artifacts(text: str, strip_timestamps: bool = True) -> str:
+    """Strips #Shorts hashtags and optional YouTube timestamps/chapter lines."""
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        if strip_timestamps and _TIMESTAMP_LINE_RE.match(raw_line):
+            continue
+        cleaned_line = _SHORTS_HASHTAG_RE.sub("", raw_line)
+        if strip_timestamps:
+            cleaned_line = _INLINE_TIMESTAMP_RE.sub("", cleaned_line)
+        # Clean dangling separators left behind after stripping #Shorts (e.g. "Title | ")
+        cleaned_line = re.sub(r"\s+[|\-–—:]+\s*$", "", cleaned_line)
+        cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).strip()
+        lines.append(cleaned_line)
+
+    result = "\n".join(lines)
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+    return result
+
+
+def _tag_to_hashtag(tag: str) -> str:
+    cleaned = tag.strip().lstrip("#")
+    words = re.findall(r"[A-Za-z0-9]+", cleaned)
+    if not words:
+        return ""
+    if len(words) == 1:
+        return f"#{words[0]}"
+    return "#" + "".join(w[:1].upper() + w[1:] for w in words)
+
+
+def _select_top_hashtags(tags: list[str] | None, max_tags: int = 8) -> list[str]:
+    hashtags: list[str] = []
+    seen: set[str] = set()
+
+    for raw_tag in tags or []:
+        norm = re.sub(r"[^a-z0-9]", "", raw_tag.lower())
+        if not norm or norm in _SKIP_META_TAGS:
+            continue
+        hashtag = _tag_to_hashtag(raw_tag)
+        if not hashtag:
+            continue
+        key = hashtag.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        hashtags.append(hashtag)
+        if len(hashtags) >= max_tags:
+            break
+
+    if not hashtags:
+        hashtags = ["#ChronoAtlas", "#History", "#HistoricalMap"]
+    return hashtags
+
+
+def _cap_caption(text: str, max_chars: int = IG_CAPTION_MAX_CHARS) -> str:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def build_instagram_caption(
+    ig_caption: str,
+    title: str,
+    tags: list[str] | None = None,
+) -> str:
+    """Uses IG_Caption (col O) if provided; else builds Title + top hashtags (no #Shorts/timestamps)."""
+    if ig_caption and ig_caption.strip():
+        return _cap_caption(ig_caption.strip())
+
+    clean_title = strip_youtube_artifacts(title, strip_timestamps=True) or "ChronoAtlas History"
+    hashtags = _select_top_hashtags(tags, max_tags=8)
+    return _cap_caption(f"{clean_title}\n\n{' '.join(hashtags)}")
+
+
+def build_facebook_caption(
+    fb_caption: str,
+    title: str,
+) -> str:
+    """Uses FB_Caption (col P) if provided; else builds Title + engagement prompt (no #Shorts)."""
+    if fb_caption and fb_caption.strip():
+        return _cap_caption(fb_caption.strip())
+
+    clean_title = strip_youtube_artifacts(title, strip_timestamps=False) or "ChronoAtlas History"
+    engagement_prompt = (
+        "Which historical empire or turning point should ChronoAtlas map next? "
+        "Share your thoughts in the comments!"
+    )
+    return _cap_caption(f"{clean_title}\n\n{engagement_prompt}")
+
+
 def build_reel_caption(title: str, description: str) -> str:
-    """Builds a clean Reel caption (<= 2,200 chars for Instagram/Facebook compatibility)."""
-    clean_title = title.strip()
-    clean_desc = description.strip()
+    """Backwards-compatible generic Reel caption builder."""
+    clean_title = strip_youtube_artifacts(title, strip_timestamps=True)
+    clean_desc = strip_youtube_artifacts(description, strip_timestamps=True)
 
     if clean_title and clean_desc:
         if clean_desc.lower().startswith(clean_title.lower()):
@@ -114,11 +212,7 @@ def build_reel_caption(title: str, description: str) -> str:
     else:
         combined = clean_title or clean_desc
 
-    # Convert YouTube-sanitized angle quotes back or keep clean whitespace
-    combined = re.sub(r"\n{3,}", "\n\n", combined).strip()
-    if len(combined) > IG_CAPTION_MAX_CHARS:
-        combined = combined[: IG_CAPTION_MAX_CHARS - 1].rstrip() + "…"
-    return combined
+    return _cap_caption(combined)
 
 
 def discover_meta_accounts(
