@@ -28,6 +28,7 @@ from typing import Any
 
 import requests
 from dotenv import load_dotenv
+from googleapiclient.http import MediaFileUpload
 
 GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
@@ -75,22 +76,18 @@ def _graph_request(
     *,
     params: dict[str, Any] | None = None,
     data: dict[str, Any] | None = None,
+    files: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     content: bytes | Any = None,
     timeout: int = HTTP_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
+    request_data = content if content is not None else data
     response = requests.request(
         method=method,
         url=url,
         params=params,
-        data=data,
-        headers=headers,
-         timeout=timeout,
-    ) if content is None else requests.request(
-        method=method,
-        url=url,
-        params=params,
-        data=content,
+        data=request_data,
+        files=files,
         headers=headers,
         timeout=timeout,
     )
@@ -214,10 +211,61 @@ def discover_meta_accounts(
     )
 
 
+def set_facebook_reel_thumbnail(
+    video_id: str,
+    local_thumb_path: str | Path,
+    page_access_token: str,
+    max_attempts: int = 5,
+    retry_delay_seconds: int = 5,
+) -> bool:
+    """Uploads and marks a custom preferred thumbnail on a published Facebook Reel."""
+    thumb_path = Path(local_thumb_path)
+    if not thumb_path.is_file():
+        log(f"  WARNING: Facebook Reel thumbnail file not found: {thumb_path}")
+        return False
+
+    mimetype = "image/png" if thumb_path.suffix.lower() == ".png" else "image/jpeg"
+    log(f"  Setting custom Facebook Reel thumbnail from '{thumb_path.name}' (is_preferred=true)...")
+
+    last_error: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with thumb_path.open("rb") as thumb_fh:
+                resp = _graph_request(
+                    "POST",
+                    f"{GRAPH_BASE_URL}/{video_id}/thumbnails",
+                    data={
+                        "access_token": page_access_token,
+                        "is_preferred": "true",
+                    },
+                    files={"source": (thumb_path.name, thumb_fh, mimetype)},
+                    timeout=HTTP_TIMEOUT_SECONDS,
+                )
+            if resp.get("success") is not False:
+                log("  Facebook Reel custom thumbnail applied successfully.")
+                return True
+            last_error = RuntimeError(f"Unexpected thumbnails response: {resp}")
+        except Exception as exc:
+            last_error = exc
+            if attempt < max_attempts:
+                log(
+                    f"  Facebook Reel thumbnail attempt {attempt}/{max_attempts} pending "
+                    f"video processing ({exc}); retrying in {retry_delay_seconds}s..."
+                )
+                time.sleep(retry_delay_seconds)
+
+    log(
+        f"  WARNING: Facebook Reel published, but custom thumbnail could not be applied "
+        f"after {max_attempts} attempts: {last_error}"
+    )
+    return False
+
+
 def upload_facebook_reel(
     local_mp4_path: str | Path,
     caption: str,
     account: MetaAccountInfo | None = None,
+    local_thumb_path: str | Path | None = None,
 ) -> str:
     """Publishes a local 9:16 MP4 to Facebook Page Reels via the 3-step Reels API."""
     mp4_path = Path(local_mp4_path)
@@ -282,6 +330,14 @@ def upload_facebook_reel(
     if finish_resp.get("success") is False:
         raise RuntimeError(f"Facebook Reels finish phase failed: {finish_resp}")
 
+    # Step 4: Set custom preferred thumbnail if available
+    if local_thumb_path is not None and Path(local_thumb_path).is_file():
+        set_facebook_reel_thumbnail(
+            video_id=video_id,
+            local_thumb_path=local_thumb_path,
+            page_access_token=resolved.page_access_token,
+        )
+
     reel_url = f"https://www.facebook.com/reel/{video_id}"
     try:
         meta_resp = _graph_request(
@@ -330,13 +386,17 @@ def upload_instagram_reel(
     drive_file_id: str,
     caption: str,
     account: MetaAccountInfo | None = None,
+    cover_drive_file_id: str | None = None,
+    cover_is_jpeg: bool = True,
+    local_cover_jpeg_path: str | Path | None = None,
+    temp_drive_folder_id: str | None = None,
 ) -> str:
-    """Publishes a 9:16 Short from Google Drive to Instagram Reels via temporary public URL."""
+    """Publishes a 9:16 Short + custom cover_url from Google Drive to Instagram Reels."""
     resolved = account or discover_meta_accounts()
     ig_token = resolved.page_access_token or resolved.user_access_token
 
-    had_public_perm = _has_anyone_permission(drive_service, drive_file_id)
-    created_perm_id: str | None = None
+    created_permissions: list[tuple[str, str]] = []
+    temp_uploaded_cover_file_id: str | None = None
 
     log(
         f"Starting Instagram Reel upload to @{resolved.ig_username} "
@@ -344,7 +404,7 @@ def upload_instagram_reel(
     )
 
     try:
-        if not had_public_perm:
+        if not _has_anyone_permission(drive_service, drive_file_id):
             perm = (
                 drive_service.permissions()
                 .create(
@@ -355,26 +415,97 @@ def upload_instagram_reel(
                 )
                 .execute(num_retries=3)
             )
-            created_perm_id = str(perm.get("id") or "anyoneWithLink")
-            log("  Granted temporary public reader permission on Drive file for Meta ingestion.")
+            created_permissions.append((drive_file_id, str(perm.get("id") or "anyoneWithLink")))
+            log("  Granted temporary public reader permission on Drive video for Meta ingestion.")
 
         direct_video_url = (
             f"https://drive.usercontent.google.com/download"
             f"?id={drive_file_id}&export=download&confirm=t"
         )
 
-        # Step 1: Create Instagram REELS media container
-        container_resp = _graph_request(
-            "POST",
-            f"{GRAPH_BASE_URL}/{resolved.ig_user_id}/media",
-            data={
-                "media_type": "REELS",
-                "video_url": direct_video_url,
-                "caption": caption,
-                "share_to_feed": "true",
-                "access_token": ig_token,
-            },
-        )
+        # Prepare temporary public JPEG cover_url if a thumbnail is available
+        direct_cover_url: str | None = None
+        active_cover_id: str | None = None
+
+        if cover_drive_file_id and cover_is_jpeg:
+            active_cover_id = cover_drive_file_id
+        elif local_cover_jpeg_path is not None and Path(local_cover_jpeg_path).is_file():
+            # Non-JPEG Drive thumbnail (e.g. PNG/WebP): upload normalized temp JPEG to Drive
+            cover_path = Path(local_cover_jpeg_path)
+            media = MediaFileUpload(str(cover_path), mimetype="image/jpeg", resumable=False)
+            try:
+                body: dict[str, Any] = {"name": f"_temp_ig_cover_{int(time.time())}.jpg"}
+                if temp_drive_folder_id:
+                    body["parents"] = [temp_drive_folder_id]
+                created_cover = (
+                    drive_service.files()
+                    .create(
+                        body=body,
+                        media_body=media,
+                        supportsAllDrives=True,
+                        fields="id",
+                    )
+                    .execute(num_retries=3)
+                )
+                temp_uploaded_cover_file_id = str(created_cover["id"])
+                active_cover_id = temp_uploaded_cover_file_id
+                log("  Uploaded temporary normalized JPEG cover to Drive for Instagram cover_url.")
+            finally:
+                if getattr(media, "_fd", None) is not None:
+                    media._fd.close()
+
+        if active_cover_id:
+            if not _has_anyone_permission(drive_service, active_cover_id):
+                c_perm = (
+                    drive_service.permissions()
+                    .create(
+                        fileId=active_cover_id,
+                        supportsAllDrives=True,
+                        body={"type": "anyone", "role": "reader"},
+                        fields="id",
+                    )
+                    .execute(num_retries=3)
+                )
+                created_permissions.append(
+                    (active_cover_id, str(c_perm.get("id") or "anyoneWithLink"))
+                )
+            direct_cover_url = (
+                f"https://drive.usercontent.google.com/download"
+                f"?id={active_cover_id}&export=download&confirm=t"
+            )
+            log("  Prepared custom 9:16 cover_url for Instagram Reel.")
+
+        # Step 1: Create Instagram REELS media container (with custom cover_url when available)
+        container_data: dict[str, Any] = {
+            "media_type": "REELS",
+            "video_url": direct_video_url,
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": ig_token,
+        }
+        if direct_cover_url:
+            container_data["cover_url"] = direct_cover_url
+
+        try:
+            container_resp = _graph_request(
+                "POST",
+                f"{GRAPH_BASE_URL}/{resolved.ig_user_id}/media",
+                data=container_data,
+            )
+        except RuntimeError as cover_exc:
+            if direct_cover_url:
+                log(
+                    f"  WARNING: Instagram rejected cover_url ({cover_exc}); "
+                    "retrying Reel container creation without cover_url..."
+                )
+                container_data.pop("cover_url", None)
+                container_resp = _graph_request(
+                    "POST",
+                    f"{GRAPH_BASE_URL}/{resolved.ig_user_id}/media",
+                    data=container_data,
+                )
+            else:
+                raise
         creation_id = str(container_resp.get("id") or "").strip()
         if not creation_id:
             raise RuntimeError(
@@ -460,18 +591,30 @@ def upload_instagram_reel(
         return permalink
 
     finally:
-        if created_perm_id is not None:
+        for target_file_id, perm_id in reversed(created_permissions):
             try:
                 drive_service.permissions().delete(
-                    fileId=drive_file_id,
-                    permissionId=created_perm_id,
+                    fileId=target_file_id,
+                    permissionId=perm_id,
                     supportsAllDrives=True,
                 ).execute(num_retries=3)
-                log("  Removed temporary public Drive permission.")
+                log(f"  Removed temporary public Drive permission on {target_file_id}.")
             except Exception as cleanup_exc:
                 log(
                     f"  WARNING: Could not remove temporary public Drive permission "
-                    f"({created_perm_id}) on {drive_file_id}: {cleanup_exc}"
+                    f"({perm_id}) on {target_file_id}: {cleanup_exc}"
+                )
+        if temp_uploaded_cover_file_id is not None:
+            try:
+                drive_service.files().delete(
+                    fileId=temp_uploaded_cover_file_id,
+                    supportsAllDrives=True,
+                ).execute(num_retries=3)
+                log("  Deleted temporary normalized JPEG cover from Drive.")
+            except Exception as del_exc:
+                log(
+                    f"  WARNING: Could not delete temporary Drive cover "
+                    f"{temp_uploaded_cover_file_id}: {del_exc}"
                 )
 
 

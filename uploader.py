@@ -42,6 +42,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from PIL import Image
 
 import meta_uploader
 
@@ -55,12 +56,14 @@ SCOPES = [
 CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB chunks for Drive download & YouTube resumable upload
 MAX_UPLOAD_RETRIES = 6
 RETRIABLE_STATUS_CODES = {500, 502, 503, 504}
-THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 STEM_SEPARATORS = {"_", "-", " ", ".", "("}
 META_TRACKER_HEADERS = ["IG_Status", "FB_Status"]
+YOUTUBE_THUMB_MAX_BYTES = 1_900_000  # Safely under YouTube's strict 2 MB thumbnails.set limit
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCAL_THUMB_PATH = BASE_DIR / "thumb.png"
+LOCAL_THUMB_JPG_PATH = BASE_DIR / "thumb_ready.jpg"
 
 
 @dataclass
@@ -418,6 +421,32 @@ def match_video_and_thumbnails(
             continue
         matching_thumbnails.append(item)
 
+    if not matching_thumbnails:
+        # Fallback 1: match shared date+slot prefix (e.g. '2026-12-23_short1_thumb.jpg')
+        slot_match = re.match(r"^(\d{4}-\d{2}-\d{2}_(?:short\d+|long\d*))", video_stem, re.IGNORECASE)
+        if slot_match:
+            slot_prefix = slot_match.group(1).lower()
+            other_same_slot = any(
+                f["id"] != video_file["id"] and f["name"].lower().startswith(slot_prefix)
+                for f in mp4_files
+            )
+            if not other_same_slot:
+                for item in folder_files:
+                    name = item.get("name", "")
+                    ext = Path(name).suffix.lower()
+                    if ext in THUMBNAIL_EXTENSIONS and name.lower().startswith(slot_prefix):
+                        matching_thumbnails.append(item)
+
+    if not matching_thumbnails and len(mp4_files) == 1:
+        # Fallback 2: if only 1 video is queued in the folder and 1+ image exists, pair them
+        all_images = [
+            item
+            for item in folder_files
+            if Path(item.get("name", "")).suffix.lower() in THUMBNAIL_EXTENSIONS
+        ]
+        if len(all_images) == 1:
+            matching_thumbnails.append(all_images[0])
+
     matching_thumbnails.sort(
         key=lambda f: (
             0 if Path(f["name"]).stem.lower() == video_stem.lower() else 1,
@@ -543,6 +572,95 @@ def upload_video_to_youtube(
     return str(video_id)
 
 
+def normalize_thumbnail_to_jpeg(
+    source_path: Path,
+    output_path: Path = LOCAL_THUMB_JPG_PATH,
+    max_bytes: int = YOUTUBE_THUMB_MAX_BYTES,
+) -> Path:
+    """Converts/compresses any PNG/JPG/WebP thumbnail to RGB JPEG (< 1.9 MB) for YT & Meta."""
+    with Image.open(source_path) as img:
+        rgb = img.convert("RGB")
+        width, height = rgb.size
+
+        for quality in (94, 88, 82, 75, 68):
+            rgb.save(output_path, format="JPEG", quality=quality, optimize=True)
+            if output_path.stat().st_size <= max_bytes:
+                return output_path
+
+        # Downscale slightly only if an ultra-dense image still exceeds 1.9 MB at quality 68
+        scale = 0.85
+        while output_path.stat().st_size > max_bytes and width > 480 and height > 480:
+            width = int(width * scale)
+            height = int(height * scale)
+            resized = rgb.resize((width, height), Image.Resampling.LANCZOS)
+            resized.save(output_path, format="JPEG", quality=82, optimize=True)
+
+    return output_path
+
+
+def wait_for_youtube_processing(
+    youtube: Any,
+    video_id: str,
+    max_wait_seconds: int = 180,
+    poll_interval: int = 5,
+) -> str:
+    """Waits for YouTube transcoding to succeed so thumbnails.set() is never overwritten."""
+    log(
+        f"Waiting for YouTube transcoding on {video_id} before applying custom thumbnail..."
+    )
+    deadline = time.monotonic() + max_wait_seconds
+    last_status = "unknown"
+
+    while time.monotonic() < deadline:
+        try:
+            resp = (
+                youtube.videos()
+                .list(part="processingDetails", id=video_id)
+                .execute(num_retries=3)
+            )
+            items = resp.get("items", [])
+            if items:
+                proc = items[0].get("processingDetails", {})
+                last_status = str(proc.get("processingStatus") or "unknown").lower()
+                if last_status == "succeeded":
+                    log(f"  YouTube processingStatus='succeeded' for {video_id}.")
+                    return last_status
+                if last_status in {"failed", "terminated"}:
+                    log(f"  WARNING: YouTube processingStatus='{last_status}' for {video_id}.")
+                    return last_status
+        except Exception as exc:
+            log(f"  WARNING: Transient error polling processingDetails ({exc}); continuing...")
+
+        time.sleep(poll_interval)
+
+    log(
+        f"  YouTube processing still '{last_status}' after {max_wait_seconds}s; "
+        "proceeding with thumbnails.set()."
+    )
+    return last_status
+
+
+def _upload_youtube_thumbnail_once(
+    youtube: Any,
+    video_id: str,
+    upload_path: Path,
+    mimetype: str,
+) -> dict[str, Any]:
+    media = MediaFileUpload(str(upload_path), mimetype=mimetype, resumable=False)
+    try:
+        return (
+            youtube.thumbnails()
+            .set(
+                videoId=video_id,
+                media_body=media,
+            )
+            .execute(num_retries=3)
+        )
+    finally:
+        if getattr(media, "_fd", None) is not None:
+            media._fd.close()
+
+
 def set_custom_thumbnail(
     youtube: Any,
     video_id: str,
@@ -550,21 +668,30 @@ def set_custom_thumbnail(
     source_meta: dict[str, Any],
     is_short: bool = False,
 ) -> None:
-    source_name = source_meta.get("name", "").lower()
-    source_mime = source_meta.get("mimeType", "")
-    if source_mime == "image/jpeg" or source_name.endswith((".jpg", ".jpeg")):
-        mimetype = "image/jpeg"
-    else:
-        mimetype = "image/png"
+    wait_for_youtube_processing(youtube, video_id)
 
-    log(f"Setting custom thumbnail from '{source_meta.get('name', thumb_path.name)}'...")
-    media = MediaFileUpload(str(thumb_path), mimetype=mimetype, resumable=False)
+    upload_path = normalize_thumbnail_to_jpeg(thumb_path)
+    size_kb = upload_path.stat().st_size / 1024
+    log(
+        f"Setting YouTube custom thumbnail from '{source_meta.get('name', thumb_path.name)}' "
+        f"({size_kb:.0f} KB JPEG)..."
+    )
+
     try:
-        youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=media,
-        ).execute(num_retries=3)
-        log("Custom thumbnail applied successfully.")
+        resp = _upload_youtube_thumbnail_once(youtube, video_id, upload_path, "image/jpeg")
+        thumb_items = resp.get("items", [{}])
+        first_item = thumb_items[0] if thumb_items else {}
+
+        if is_short and "shortsAspectRatio" not in first_item:
+            # Give YouTube 6s after transcoding to finalize Short classification, then lock in 9:16 cover
+            log("  Re-applying Short thumbnail after 6s to lock in 9:16 shortsAspectRatio...")
+            time.sleep(6)
+            resp = _upload_youtube_thumbnail_once(youtube, video_id, upload_path, "image/jpeg")
+            thumb_items = resp.get("items", [{}])
+            first_item = thumb_items[0] if thumb_items else {}
+
+        variants = ", ".join(first_item.keys()) or "default"
+        log(f"YouTube custom thumbnail applied successfully (variants: {variants}).")
     except HttpError as exc:
         if is_short:
             log(
@@ -574,15 +701,10 @@ def set_custom_thumbnail(
             return
         if exc.resp.status in RETRIABLE_STATUS_CODES:
             raise
-        # Non-retriable 4xx (e.g. >2 MB thumbnail or unverified channel phone number):
-        # warn clearly without aborting post-upload Drive move & Tracker status update.
         log(
             f"WARNING: Video uploaded, but custom thumbnail could not be set "
             f"(HTTP {exc.resp.status}): {exc}"
         )
-    finally:
-        if getattr(media, "_fd", None) is not None:
-            media._fd.close()
 
 
 def move_drive_file(
@@ -731,8 +853,11 @@ def cross_post_short_to_meta(
     local_video_path: Path,
     title: str,
     raw_description: str,
+    thumb_meta: dict[str, Any] | None = None,
+    local_thumb_jpeg_path: Path | None = None,
+    queue_folder_id: str | None = None,
 ) -> tuple[str, str]:
-    """Cross-posts a 9:16 Short to Instagram Reels & Facebook Reels without raising."""
+    """Cross-posts a 9:16 Short + custom cover thumbnail to Instagram & Facebook Reels."""
     load_dotenv()
     if not os.environ.get("META_ACCESS_TOKEN", "").strip():
         log("WARNING: META_ACCESS_TOKEN is not set; skipping Instagram & Facebook Reels.")
@@ -751,12 +876,23 @@ def cross_post_short_to_meta(
         log(f"WARNING: Meta account discovery failed; skipping Reels cross-post: {exc}")
         return f"Failed ({err})", f"Failed ({err})"
 
+    cover_drive_id = thumb_meta.get("id") if thumb_meta else None
+    cover_name = (thumb_meta.get("name") or "").lower() if thumb_meta else ""
+    cover_mime = (thumb_meta.get("mimeType") or "").lower() if thumb_meta else ""
+    cover_is_jpeg = bool(
+        cover_drive_id and (cover_mime == "image/jpeg" or cover_name.endswith((".jpg", ".jpeg")))
+    )
+
     try:
         ig_url = meta_uploader.upload_instagram_reel(
             drive_service=drive,
             drive_file_id=drive_file_id,
             caption=caption,
             account=account,
+            cover_drive_file_id=cover_drive_id,
+            cover_is_jpeg=cover_is_jpeg,
+            local_cover_jpeg_path=local_thumb_jpeg_path,
+            temp_drive_folder_id=queue_folder_id,
         )
         ig_status = f"Uploaded ({ig_url})"
     except Exception as exc:
@@ -768,6 +904,7 @@ def cross_post_short_to_meta(
             local_mp4_path=local_video_path,
             caption=caption,
             account=account,
+            local_thumb_path=local_thumb_jpeg_path,
         )
         fb_status = f"Uploaded ({fb_url})"
     except Exception as exc:
@@ -911,9 +1048,16 @@ def main(argv: list[str] | None = None) -> int:
         download_drive_file(drive, video_meta, local_video_path)
 
         first_thumb_meta: dict[str, Any] | None = None
+        normalized_thumb_path: Path | None = None
         if matching_thumbs:
             first_thumb_meta = matching_thumbs[0]
             download_drive_file(drive, first_thumb_meta, LOCAL_THUMB_PATH)
+            normalized_thumb_path = normalize_thumbnail_to_jpeg(LOCAL_THUMB_PATH)
+        else:
+            log(
+                f"WARNING: No matching thumbnail image found in QUEUE_FOLDER_ID for "
+                f"'{video_meta['name']}'. Proceeding without custom thumbnail."
+            )
 
         video_id = upload_video_to_youtube(
             youtube=youtube,
@@ -944,6 +1088,9 @@ def main(argv: list[str] | None = None) -> int:
                     local_video_path=local_video_path,
                     title=clean_title,
                     raw_description=ready_row.description,
+                    thumb_meta=first_thumb_meta,
+                    local_thumb_jpeg_path=normalized_thumb_path,
+                    queue_folder_id=config.queue_folder_id,
                 )
             else:
                 log("16:9 Long-format documentary detected; skipping Instagram & Facebook Reels.")
@@ -983,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     finally:
-        for temp_path in (local_video_path, LOCAL_THUMB_PATH):
+        for temp_path in (local_video_path, LOCAL_THUMB_PATH, LOCAL_THUMB_JPG_PATH):
             if temp_path.is_file():
                 try:
                     temp_path.unlink()
