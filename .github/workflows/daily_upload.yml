@@ -2,11 +2,11 @@ name: Daily CHRONOATLAS Upload
 
 on:
   schedule:
-    # Runs 4 times daily (PKT = UTC+5): 1 Long Documentary + 3 Shorts
-    - cron: '0 10 * * *'   # 3:00 PM PKT (Short 1)
-    - cron: '0 13 * * *'   # 6:00 PM PKT (Short 2)
-    - cron: '30 15 * * *'  # 8:30 PM PKT (Short 3)
-    - cron: '30 17 * * *'  # 10:30 PM PKT (Long Documentary)
+    # Runs 4 times daily (PKT = UTC+5), offset +7m off :00/:30 to avoid GitHub cron queue drops:
+    - cron: '7 10 * * *'   # 3:07 PM PKT (Short 1)
+    - cron: '7 13 * * *'   # 6:07 PM PKT (Short 2)
+    - cron: '37 15 * * *'  # 8:37 PM PKT (Short 3)
+    - cron: '37 17 * * *'  # 10:37 PM PKT (Long Documentary)
   workflow_dispatch:
 
 concurrency:

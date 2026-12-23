@@ -11,7 +11,7 @@ Workflow:
 4. Queries QUEUE_FOLDER_ID (supportsAllDrives=True) and downloads the matching .mp4
    in 10 MB chunks, plus the first matching thumbnail (.png/.jpg) as thumb.png.
 5. Uploads the video to YouTube via 10 MB resumable upload (categoryId "27",
-   privacyStatus "private", selfDeclaredMadeForKids=False) and sets the custom thumbnail
+   privacyStatus "public", selfDeclaredMadeForKids=False) and sets the custom thumbnail
    (skipping gracefully with a warning if YouTube rejects custom thumbnails on Shorts).
 6. Moves the uploaded .mp4 and all matching thumbnails from QUEUE_FOLDER_ID to
    UPLOADED_FOLDER_ID (supportsAllDrives=True).
@@ -460,10 +460,14 @@ def upload_video_to_youtube(
     if tags:
         snippet["tags"] = tags
 
+    privacy_status = os.environ.get("YOUTUBE_PRIVACY_STATUS", "public").strip().lower()
+    if privacy_status not in {"public", "private", "unlisted"}:
+        privacy_status = "public"
+
     body = {
         "snippet": snippet,
         "status": {
-            "privacyStatus": "private",
+            "privacyStatus": privacy_status,
             "selfDeclaredMadeForKids": False,
         },
     }
