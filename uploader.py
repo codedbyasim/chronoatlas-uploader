@@ -492,7 +492,9 @@ def upload_video_to_youtube(
     snippet: dict[str, Any] = {
         "title": title,
         "description": description,
-        "categoryId": "27",  # Education
+        "categoryId": "27",  # Education (Type/Academic system/Level left None)
+        "defaultLanguage": "en",  # Title & description language: English
+        "defaultAudioLanguage": "en",  # Video language: English (Caption certification: None)
     }
     if tags:
         snippet["tags"] = tags
@@ -506,6 +508,8 @@ def upload_video_to_youtube(
         "status": {
             "privacyStatus": privacy_status,
             "selfDeclaredMadeForKids": False,
+            "license": "youtube",  # Standard YouTube License
+            "embeddable": True,  # Allow embedding: Checked
         },
     }
 
@@ -520,6 +524,7 @@ def upload_video_to_youtube(
         part="snippet,status",
         body=body,
         media_body=media,
+        notifySubscribers=True,  # Publish to subscriptions feed and notify subscribers: Checked
     )
 
     log(f"Starting YouTube 10 MB resumable upload: '{title}'")
