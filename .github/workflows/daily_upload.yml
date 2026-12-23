@@ -40,4 +40,5 @@ jobs:
           TRACKER_SHEET_ID: ${{ secrets.TRACKER_SHEET_ID }}
           QUEUE_FOLDER_ID: ${{ secrets.QUEUE_FOLDER_ID }}
           UPLOADED_FOLDER_ID: ${{ secrets.UPLOADED_FOLDER_ID }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
         run: python uploader.py

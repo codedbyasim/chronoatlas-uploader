@@ -13,13 +13,18 @@ Workflow:
 5. Uploads the video to YouTube via 10 MB resumable upload (categoryId "27",
    privacyStatus "public", selfDeclaredMadeForKids=False) and sets the custom thumbnail
    (skipping gracefully with a warning if YouTube rejects custom thumbnails on Shorts).
-6. Moves the uploaded .mp4 and all matching thumbnails from QUEUE_FOLDER_ID to
+6. For 9:16 Shorts: cross-posts to Instagram Reels (@chronoatlasmap) and Facebook Page
+   Reels (Chronoaltas) via meta_uploader.py, catching Meta errors gracefully so YouTube
+   upload and Drive archival never fail. (16:9 Long documentaries upload to YouTube only.)
+7. Moves the uploaded .mp4 and all matching thumbnails from QUEUE_FOLDER_ID to
    UPLOADED_FOLDER_ID (supportsAllDrives=True).
-7. Updates Tracker!H{row} to "Uploaded (<YouTube URL>)".
+8. Updates Tracker!H{row} to "Uploaded (<YouTube URL>)" and Tracker!M{row}:N{row} with
+   IG_Status and FB_Status.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -38,6 +43,8 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
+import meta_uploader
+
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -50,6 +57,7 @@ MAX_UPLOAD_RETRIES = 6
 RETRIABLE_STATUS_CODES = {500, 502, 503, 504}
 THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 STEM_SEPARATORS = {"_", "-", " ", ".", "("}
+META_TRACKER_HEADERS = ["IG_Status", "FB_Status"]
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCAL_THUMB_PATH = BASE_DIR / "thumb.png"
@@ -598,6 +606,87 @@ def move_drive_file(
     ).execute(num_retries=3)
 
 
+def ensure_tracker_meta_headers(
+    sheets: Any,
+    spreadsheet_id: str,
+    dry_run: bool = False,
+) -> None:
+    """Ensures Tracker tab has >= 14 columns and M1:N1 headers [IG_Status, FB_Status]."""
+    meta = (
+        sheets.spreadsheets()
+        .get(
+            spreadsheetId=spreadsheet_id,
+            fields="properties(title),sheets(properties(sheetId,title,gridProperties(columnCount)))",
+        )
+        .execute(num_retries=3)
+    )
+    sheet_title = meta.get("properties", {}).get("title", spreadsheet_id)
+
+    tracker_props: dict[str, Any] | None = None
+    for sheet in meta.get("sheets", []):
+        props = sheet.get("properties", {})
+        if props.get("title") == "Tracker":
+            tracker_props = props
+            break
+
+    if tracker_props is None:
+        raise RuntimeError(f"Could not find 'Tracker' tab in Google Sheet '{sheet_title}'.")
+
+    col_count = int(tracker_props.get("gridProperties", {}).get("columnCount", 0))
+    if col_count < 14:
+        needed = 14 - col_count
+        if dry_run:
+            log(
+                f"Verified Google Sheet       : {sheet_title} "
+                f"([DRY-RUN] would expand 'Tracker' by {needed} column(s) for M1:N1={META_TRACKER_HEADERS})"
+            )
+            return
+        log(f"Expanding 'Tracker' tab by {needed} column(s) to support M:N...")
+        sheets.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={
+                "requests": [
+                    {
+                        "appendDimension": {
+                            "sheetId": tracker_props["sheetId"],
+                            "dimension": "COLUMNS",
+                            "length": needed,
+                        }
+                    }
+                ]
+            },
+        ).execute(num_retries=3)
+
+    header_resp = (
+        sheets.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range="Tracker!M1:N1")
+        .execute(num_retries=3)
+    )
+    existing_row = header_resp.get("values", [[]])[0] if header_resp.get("values") else []
+    normalized = [str(c).strip() for c in existing_row[:2]]
+
+    if normalized != META_TRACKER_HEADERS:
+        if dry_run:
+            log(
+                f"Verified Google Sheet       : {sheet_title} "
+                f"([DRY-RUN] would set Tracker!M1:N1 -> {META_TRACKER_HEADERS})"
+            )
+        else:
+            log(f"Setting Tracker!M1:N1 headers -> {META_TRACKER_HEADERS}")
+            sheets.spreadsheets().values().update(
+                spreadsheetId=spreadsheet_id,
+                range="Tracker!M1:N1",
+                valueInputOption="RAW",
+                body={"values": [META_TRACKER_HEADERS]},
+            ).execute(num_retries=3)
+    elif dry_run:
+        log(
+            f"Verified Google Sheet       : {sheet_title} "
+            f"(Tracker!M1:N1 = {META_TRACKER_HEADERS})"
+        )
+
+
 def update_tracker_status(
     sheets: Any,
     spreadsheet_id: str,
@@ -614,7 +703,81 @@ def update_tracker_status(
     ).execute(num_retries=3)
 
 
-def verify_authenticated_channel(youtube: Any) -> None:
+def update_tracker_meta_status(
+    sheets: Any,
+    spreadsheet_id: str,
+    row_number: int,
+    ig_status: str,
+    fb_status: str,
+) -> None:
+    cell_range = f"Tracker!M{row_number}:N{row_number}"
+    log(f"Updating {cell_range} -> IG='{ig_status}', FB='{fb_status}'")
+    sheets.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=cell_range,
+        valueInputOption="RAW",
+        body={"values": [[ig_status, fb_status]]},
+    ).execute(num_retries=3)
+
+
+def _summarize_error(exc: Exception, max_len: int = 120) -> str:
+    msg = re.sub(r"\s+", " ", str(exc)).strip()
+    return (msg[: max_len - 1] + "…") if len(msg) > max_len else msg
+
+
+def cross_post_short_to_meta(
+    drive: Any,
+    drive_file_id: str,
+    local_video_path: Path,
+    title: str,
+    raw_description: str,
+) -> tuple[str, str]:
+    """Cross-posts a 9:16 Short to Instagram Reels & Facebook Reels without raising."""
+    load_dotenv()
+    if not os.environ.get("META_ACCESS_TOKEN", "").strip():
+        log("WARNING: META_ACCESS_TOKEN is not set; skipping Instagram & Facebook Reels.")
+        return "Skipped (No META_ACCESS_TOKEN)", "Skipped (No META_ACCESS_TOKEN)"
+
+    caption = meta_uploader.build_reel_caption(title, raw_description)
+
+    try:
+        account = meta_uploader.discover_meta_accounts()
+        log(
+            f"Meta targets discovered: Facebook Page '{account.fb_page_name}' "
+            f"({account.fb_page_id}) & Instagram @{account.ig_username} ({account.ig_user_id})"
+        )
+    except Exception as exc:
+        err = _summarize_error(exc)
+        log(f"WARNING: Meta account discovery failed; skipping Reels cross-post: {exc}")
+        return f"Failed ({err})", f"Failed ({err})"
+
+    try:
+        ig_url = meta_uploader.upload_instagram_reel(
+            drive_service=drive,
+            drive_file_id=drive_file_id,
+            caption=caption,
+            account=account,
+        )
+        ig_status = f"Uploaded ({ig_url})"
+    except Exception as exc:
+        log(f"WARNING: Instagram Reel cross-post failed (YouTube upload unaffected): {exc}")
+        ig_status = f"Failed ({_summarize_error(exc)})"
+
+    try:
+        fb_url = meta_uploader.upload_facebook_reel(
+            local_mp4_path=local_video_path,
+            caption=caption,
+            account=account,
+        )
+        fb_status = f"Uploaded ({fb_url})"
+    except Exception as exc:
+        log(f"WARNING: Facebook Reel cross-post failed (YouTube upload unaffected): {exc}")
+        fb_status = f"Failed ({_summarize_error(exc)})"
+
+    return ig_status, fb_status
+
+
+def verify_authenticated_channel(youtube: Any) -> tuple[str, str]:
     response = youtube.channels().list(part="snippet", mine=True).execute(num_retries=3)
     items = response.get("items", [])
     if not items:
@@ -625,10 +788,79 @@ def verify_authenticated_channel(youtube: Any) -> None:
     channel = items[0]
     title = channel.get("snippet", {}).get("title", "<unknown>")
     channel_id = channel.get("id", "<unknown>")
-    log(f"Authenticated YouTube channel: {title} ({channel_id})")
+    log(f"Verified YouTube Channel    : {title} ({channel_id})")
+    return title, channel_id
 
 
-def main() -> int:
+def run_dry_run(
+    config: Config,
+    youtube: Any,
+    drive: Any,
+    sheets: Any,
+) -> int:
+    """Verifies YouTube, Google Drive, Google Sheets, Facebook Page, and Instagram Account."""
+    log("=== CHRONOATLAS Multi-Platform Dry-Run Verification ===")
+    yt_title, yt_id = verify_authenticated_channel(youtube)
+
+    queue_meta = (
+        drive.files()
+        .get(fileId=config.queue_folder_id, supportsAllDrives=True, fields="id,name")
+        .execute(num_retries=3)
+    )
+    uploaded_meta = (
+        drive.files()
+        .get(fileId=config.uploaded_folder_id, supportsAllDrives=True, fields="id,name")
+        .execute(num_retries=3)
+    )
+    queue_files = list_folder_files(drive, config.queue_folder_id)
+    uploaded_files = list_folder_files(drive, config.uploaded_folder_id)
+    log(
+        f"Verified Google Drive Queue : {queue_meta.get('name')} "
+        f"({config.queue_folder_id}, {len(queue_files)} file(s))"
+    )
+    log(
+        f"Verified Google Drive Arch. : {uploaded_meta.get('name')} "
+        f"({config.uploaded_folder_id}, {len(uploaded_files)} file(s))"
+    )
+
+    ensure_tracker_meta_headers(sheets, config.tracker_sheet_id, dry_run=True)
+    ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
+    if ready_row:
+        short_flag = is_short_video(ready_row.chosen_length, ready_row.filename)
+        platforms = "YouTube + Instagram Reels + Facebook Reels" if short_flag else "YouTube only (16:9 Long)"
+        log(
+            f"Next Ready Row Preview      : Row {ready_row.row_number} "
+            f"('{ready_row.filename}' -> {platforms})"
+        )
+    else:
+        log("Next Ready Row Preview      : <none currently marked 'Ready'>")
+
+    meta_account = meta_uploader.verify_meta_connection()
+
+    print("\n=== Discovered & Verified Platform IDs ===")
+    print(f"YOUTUBE_CHANNEL_NAME={yt_title}")
+    print(f"YOUTUBE_CHANNEL_ID={yt_id}")
+    print(f"FB_PAGE_NAME={meta_account.fb_page_name}")
+    print(f"FB_PAGE_ID={meta_account.fb_page_id}")
+    print(f"IG_USERNAME={meta_account.ig_username}")
+    print(f"IG_USER_ID={meta_account.ig_user_id}")
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Upload queued CHRONOATLAS videos from Google Drive to YouTube, Facebook Reels, and Instagram Reels."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify YouTube, Google Drive, Google Sheets, Facebook Page, and Instagram Account without uploading.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     config = load_config()
     creds = get_credentials(config)
 
@@ -636,7 +868,11 @@ def main() -> int:
     drive = build("drive", "v3", credentials=creds, cache_discovery=False)
     sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
 
+    if args.dry_run:
+        return run_dry_run(config, youtube, drive, sheets)
+
     verify_authenticated_channel(youtube)
+    ensure_tracker_meta_headers(sheets, config.tracker_sheet_id, dry_run=False)
 
     ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
     if ready_row is None:
@@ -688,6 +924,8 @@ def main() -> int:
         )
         youtube_url = f"https://youtu.be/{video_id}"
         uploaded_status = f"Uploaded ({youtube_url})"
+        ig_status = "Skipped (16:9 Long)"
+        fb_status = "Skipped (16:9 Long)"
 
         try:
             if first_thumb_meta is not None and LOCAL_THUMB_PATH.is_file():
@@ -699,6 +937,17 @@ def main() -> int:
                     is_short=is_short,
                 )
 
+            if is_short:
+                ig_status, fb_status = cross_post_short_to_meta(
+                    drive=drive,
+                    drive_file_id=video_meta["id"],
+                    local_video_path=local_video_path,
+                    title=clean_title,
+                    raw_description=ready_row.description,
+                )
+            else:
+                log("16:9 Long-format documentary detected; skipping Instagram & Facebook Reels.")
+
             for file_meta in [video_meta, *matching_thumbs]:
                 move_drive_file(
                     drive=drive,
@@ -708,13 +957,26 @@ def main() -> int:
                 )
         finally:
             # Always record the uploaded YouTube URL once videos.insert succeeds so
-            # subsequent daily runs never duplicate-upload the same documentary.
+            # subsequent daily runs never duplicate-upload the same video.
             update_tracker_status(
                 sheets=sheets,
                 spreadsheet_id=config.tracker_sheet_id,
                 row_number=ready_row.row_number,
                 status_value=uploaded_status,
             )
+            try:
+                update_tracker_meta_status(
+                    sheets=sheets,
+                    spreadsheet_id=config.tracker_sheet_id,
+                    row_number=ready_row.row_number,
+                    ig_status=ig_status,
+                    fb_status=fb_status,
+                )
+            except Exception as meta_sheet_exc:
+                log(
+                    f"WARNING: Could not update Tracker!M{ready_row.row_number}:N{ready_row.row_number}: "
+                    f"{meta_sheet_exc}"
+                )
             tracker_updated = True
 
         log(f"Pipeline completed successfully for row {ready_row.row_number}: {youtube_url}")
