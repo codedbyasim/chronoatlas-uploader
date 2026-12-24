@@ -663,30 +663,57 @@ def match_video_and_thumbnails(
         matching_thumbnails.append(item)
 
     if not matching_thumbnails:
-        # Fallback 1: match shared date+slot prefix (e.g. '2026-12-23_short1_thumb.jpg')
-        slot_match = re.match(r"^(\d{4}-\d{2}-\d{2}_(?:short\d+|long\d*))", video_stem, re.IGNORECASE)
-        if slot_match:
-            slot_prefix = slot_match.group(1).lower()
-            other_same_slot = any(
-                f["id"] != video_file["id"] and f["name"].lower().startswith(slot_prefix)
+        # Fallback 1: match shared YYYY-MM-DD_<token> prefix (e.g. '2026-12-24_short1',
+        # '2026-12-24_long', or '2026-12-24_persia') if unique among queued .mp4 files
+        for stem_candidate in candidate_stems:
+            prefix_match = re.match(r"^(\d{4}-\d{2}-\d{2}_[a-z0-9]+)", stem_candidate, re.IGNORECASE)
+            if not prefix_match:
+                continue
+            slot_prefix = prefix_match.group(1).lower()
+            other_same_prefix = any(
+                f["id"] != video_file["id"] and _matches_video_stem(f["name"][:-4], slot_prefix)
                 for f in mp4_files
             )
-            if not other_same_slot:
-                for item in folder_files:
-                    name = item.get("name", "")
-                    ext = Path(name).suffix.lower()
-                    if ext in THUMBNAIL_EXTENSIONS and name.lower().startswith(slot_prefix):
-                        matching_thumbnails.append(item)
+            if other_same_prefix:
+                continue
+            for item in folder_files:
+                name = item.get("name", "")
+                ext = Path(name).suffix.lower()
+                if ext in THUMBNAIL_EXTENSIONS and _matches_video_stem(name[: -len(ext)], slot_prefix):
+                    matching_thumbnails.append(item)
+            if matching_thumbnails:
+                break
+
+    if not matching_thumbnails:
+        # Fallback 2: match image keyword from YYYY-MM-DD_<word>_thumb... (e.g. 'persia' in
+        # '2026-12-24_persia_thumb1_superpower.jpg' -> '2026-12-24_persian_empire.mp4')
+        actual_lower = actual_video_stem.lower()
+        other_mp4_lowers = [
+            f["name"][:-4].lower() for f in mp4_files if f["id"] != video_file["id"]
+        ]
+        for item in folder_files:
+            name = item.get("name", "")
+            ext = Path(name).suffix.lower()
+            if ext not in THUMBNAIL_EXTENSIONS:
+                continue
+            thumb_match = re.match(
+                r"^\d{4}-\d{2}-\d{2}_([a-z0-9]{4,})_thumb", name[: -len(ext)], re.IGNORECASE
+            )
+            if not thumb_match:
+                continue
+            keyword = thumb_match.group(1).lower()
+            if keyword in actual_lower and not any(keyword in other for other in other_mp4_lowers):
+                matching_thumbnails.append(item)
 
     if not matching_thumbnails and len(mp4_files) == 1:
-        # Fallback 2: if only 1 video is queued in the folder and 1+ image exists, pair them
+        # Fallback 3: if only 1 video is queued in the folder, pair all queued thumbnail images
         all_images = [
             item
             for item in folder_files
             if Path(item.get("name", "")).suffix.lower() in THUMBNAIL_EXTENSIONS
         ]
-        if len(all_images) == 1:
-            matching_thumbnails.append(all_images[0])
+        if all_images:
+            matching_thumbnails.extend(all_images)
 
     matching_thumbnails.sort(
         key=lambda f: (
