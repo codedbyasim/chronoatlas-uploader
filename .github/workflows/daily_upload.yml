@@ -6,8 +6,14 @@ on:
     # uploader.py spaces on-time videos across 3:00 PM, 6:00 PM, 8:30 PM, and 10:30 PM PKT while
     # automatically catching up late/overnight/morning Gemini renders and waiting gracefully if
     # Gemini is still uploading an .mp4 or thumbnail to Google Drive.
-    - cron: '7,27,47 * * * *'
+    - cron: '9,29,49 * * * *'
   workflow_dispatch:
+    inputs:
+      respect_schedule:
+        description: 'Respect PKT 4-slot pacing (true for automated external triggers, false to upload immediately)'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: read
@@ -44,4 +50,5 @@ jobs:
           QUEUE_FOLDER_ID: ${{ secrets.QUEUE_FOLDER_ID }}
           UPLOADED_FOLDER_ID: ${{ secrets.UPLOADED_FOLDER_ID }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          RESPECT_SCHEDULE: ${{ inputs.respect_schedule || 'false' }}
         run: python uploader.py

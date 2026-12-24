@@ -403,6 +403,12 @@ def _fetch_recent_tracker_publish_times(
     return published_times
 
 
+def _is_scheduled_invocation() -> bool:
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() == "schedule":
+        return True
+    return os.environ.get("RESPECT_SCHEDULE", "").strip().lower() in {"1", "true", "yes"}
+
+
 def should_proceed_for_scheduled_slot(
     sheets: Any,
     youtube: Any,
@@ -411,7 +417,7 @@ def should_proceed_for_scheduled_slot(
     now_utc: datetime | None = None,
 ) -> bool:
     """Enforces PKT 4-slot pacing on time, while immediately catching up late/overdue Gemini renders."""
-    if os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() != "schedule":
+    if not _is_scheduled_invocation():
         return True
 
     current_utc = now_utc or datetime.now(timezone.utc)
@@ -722,7 +728,7 @@ def select_next_uploadable_candidate(
     current_utc = now_utc or datetime.now(timezone.utc)
     now_pkt = current_utc.astimezone(PKT_TZ)
     cycle_date = (now_pkt - timedelta(days=1)).date() if now_pkt.hour < 5 else now_pkt.date()
-    is_scheduled = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() == "schedule"
+    is_scheduled = _is_scheduled_invocation()
     in_daytime_short_window = (14 * 60 + 55) <= (now_pkt.hour * 60 + now_pkt.minute) < (22 * 60 + 25)
 
     def _row_sort_priority(idx_and_row: tuple[int, ReadyRow]) -> tuple[int, int]:
