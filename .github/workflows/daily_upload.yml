@@ -2,10 +2,11 @@ name: Daily CHRONOATLAS Upload
 
 on:
   schedule:
-    # Multi-attempt ticks every 20m across 3:07 PM PKT – 1:47 AM PKT (10:07 – 20:47 UTC).
-    # uploader.py's PKT slot pacer enforces 1 upload per slot (3:00 PM, 6:00 PM, 8:30 PM, 10:30 PM PKT)
-    # while recovering within minutes if GitHub ever delays or drops a single cron tick.
-    - cron: '7,27,47 10-20 * * *'
+    # 24/7 round-the-clock check every 20 minutes (72 checks/day on Public repo = free/unlimited).
+    # uploader.py spaces on-time videos across 3:00 PM, 6:00 PM, 8:30 PM, and 10:30 PM PKT while
+    # automatically catching up late/overnight/morning Gemini renders and waiting gracefully if
+    # Gemini is still uploading an .mp4 or thumbnail to Google Drive.
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 
 permissions:

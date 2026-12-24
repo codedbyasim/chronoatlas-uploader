@@ -63,6 +63,11 @@ META_TRACKER_HEADERS = ["IG_Status", "FB_Status", "IG_Caption", "FB_Caption"]
 YOUTUBE_THUMB_MAX_BYTES = 1_900_000  # Safely under YouTube's strict 2 MB thumbnails.set limit
 PKT_TZ = timezone(timedelta(hours=5))
 MIN_SLOT_GAP_MINUTES = 40
+CATCHUP_MIN_GAP_MINUTES = 18
+THUMBNAIL_GRACE_MINUTES = 15
+MIN_VALID_VIDEO_BYTES = 50_000
+_READY_STATUS_VALUES = {"ready", "ready to upload", "queued"}
+_ROW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _YOUTUBE_URL_ID_RE = re.compile(
     r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#\s)]*&)?v=|shorts/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"
 )
@@ -332,10 +337,25 @@ def allowed_daily_slots_for_pkt(now_pkt: datetime) -> int:
     return 3
 
 
-def _current_pkt_cycle_start_utc(now_pkt: datetime) -> datetime:
+def _parse_row_date_pkt(date_str: str, filename: str):
+    """Extracts a YYYY-MM-DD date from Tracker column A (Date) or column B (Filename)."""
+    for text in (date_str, filename):
+        if not text or text.strip().lower().startswith("pre-"):
+            continue
+        match = _ROW_DATE_RE.search(text)
+        if match:
+            try:
+                return datetime.strptime(match.group(1), "%Y-%m-%d").date()
+            except ValueError:
+                continue
+    return None
+
+
+def _today_slot_window_start_utc(now_pkt: datetime) -> datetime:
+    """Returns 14:50 PKT of the active publishing cycle (anchored at 05:00 AM PKT)."""
     cycle_date = (now_pkt - timedelta(days=1)).date() if now_pkt.hour < 5 else now_pkt.date()
     return datetime(
-        cycle_date.year, cycle_date.month, cycle_date.day, 5, 0, tzinfo=PKT_TZ
+        cycle_date.year, cycle_date.month, cycle_date.day, 14, 50, tzinfo=PKT_TZ
     ).astimezone(timezone.utc)
 
 
@@ -387,53 +407,83 @@ def should_proceed_for_scheduled_slot(
     sheets: Any,
     youtube: Any,
     spreadsheet_id: str,
+    candidate_row: ReadyRow | None = None,
     now_utc: datetime | None = None,
 ) -> bool:
-    """Enforces PKT 4-slot pacing across multi-retry GitHub cron ticks (skipped on manual runs)."""
+    """Enforces PKT 4-slot pacing on time, while immediately catching up late/overdue Gemini renders."""
     if os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() != "schedule":
         return True
 
     current_utc = now_utc or datetime.now(timezone.utc)
     now_pkt = current_utc.astimezone(PKT_TZ)
-    allowed_slots = allowed_daily_slots_for_pkt(now_pkt)
+    cycle_date = (now_pkt - timedelta(days=1)).date() if now_pkt.hour < 5 else now_pkt.date()
 
+    row_date = (
+        _parse_row_date_pkt(candidate_row.date, candidate_row.filename)
+        if candidate_row is not None
+        else None
+    )
+    # Overdue backlog from an earlier date uploads 24/7 (even morning/noon) without waiting for 3 PM!
+    is_overdue_backlog = row_date is not None and row_date < cycle_date
+
+    pub_times = _fetch_recent_tracker_publish_times(sheets, youtube, spreadsheet_id)
+
+    if is_overdue_backlog:
+        if pub_times:
+            elapsed = (current_utc - max(pub_times)).total_seconds() / 60.0
+            if elapsed < CATCHUP_MIN_GAP_MINUTES:
+                log(
+                    f"Catch-up pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): overdue video from {row_date} "
+                    f"queued, waiting {CATCHUP_MIN_GAP_MINUTES - elapsed:.1f}m spacing after previous upload."
+                )
+                return False
+        log(
+            f"Catch-up pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): overdue Gemini video from {row_date} "
+            "detected — uploading immediately!"
+        )
+        return True
+
+    allowed_slots = allowed_daily_slots_for_pkt(now_pkt)
     if allowed_slots <= 0:
         log(
-            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): before 14:55 PKT daily window; "
-            "skipping tick."
+            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): next video is scheduled for today "
+            f"({cycle_date}); waiting for 3:00 PM PKT Slot 1."
         )
         return False
 
-    cycle_start_utc = _current_pkt_cycle_start_utc(now_pkt)
-    pub_times = _fetch_recent_tracker_publish_times(sheets, youtube, spreadsheet_id)
-    cycle_uploads = [t for t in pub_times if t >= cycle_start_utc]
+    # Count only uploads published during today's >=14:50 PKT slot window so morning catch-ups
+    # of yesterday's late renders never consume today's 3 PM / 6 PM / 8:30 PM slots.
+    slot_window_start_utc = _today_slot_window_start_utc(now_pkt)
+    slot_uploads = [t for t in pub_times if t >= slot_window_start_utc]
 
-    if len(cycle_uploads) >= allowed_slots:
+    if len(slot_uploads) >= allowed_slots:
         log(
-            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(cycle_uploads)}/{allowed_slots} "
-            "video(s) already published for today's PKT window. Waiting for next slot."
+            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(slot_uploads)}/{allowed_slots} "
+            "video(s) already published for current PKT slot. Waiting for next slot."
         )
         return False
 
+    min_gap = CATCHUP_MIN_GAP_MINUTES if allowed_slots >= 99 else MIN_SLOT_GAP_MINUTES
     if pub_times:
         latest_utc = max(pub_times)
         elapsed_minutes = (current_utc - latest_utc).total_seconds() / 60.0
-        if elapsed_minutes < MIN_SLOT_GAP_MINUTES:
+        if elapsed_minutes < min_gap:
             log(
                 f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): last Tracker upload was "
-                f"{elapsed_minutes:.1f}m ago (< {MIN_SLOT_GAP_MINUTES}m spacing). Waiting for next tick."
+                f"{elapsed_minutes:.1f}m ago (< {min_gap}m spacing). Waiting for next tick."
             )
             return False
 
     slot_label = "unlimited/catch-up" if allowed_slots >= 99 else str(allowed_slots)
     log(
-        f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(cycle_uploads)}/{slot_label} "
+        f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(slot_uploads)}/{slot_label} "
         "published today — slot is open, proceeding with upload!"
     )
     return True
 
 
-def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
+def find_ready_rows(sheets: Any, spreadsheet_id: str) -> list[ReadyRow]:
+    """Returns all Tracker rows marked Ready/Queued so a still-rendering row never blocks others."""
     response = (
         sheets.spreadsheets()
         .values()
@@ -441,6 +491,7 @@ def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
         .execute(num_retries=3)
     )
     rows: list[list[Any]] = response.get("values", [])
+    ready_rows: list[ReadyRow] = []
 
     for row_number, row in enumerate(rows, start=2):
         padded = [str(cell) for cell in row[:16]] + [""] * max(0, 16 - len(row))
@@ -457,26 +508,35 @@ def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
         ig_caption = padded[14]
         fb_caption = padded[15]
 
-        if status.strip().lower() == "ready":
+        if status.strip().lower() in _READY_STATUS_VALUES:
             clean_filename = Path(filename.strip()).name
             if not clean_filename:
-                raise ValueError(
-                    f"Tracker row {row_number} has Status='Ready' but Filename (column B) is empty."
+                log(
+                    f"WARNING: Tracker row {row_number} has Status='{status.strip()}' "
+                    "but Filename (column B) is empty; skipping row."
                 )
-            return ReadyRow(
-                row_number=row_number,
-                date=date_val.strip(),
-                filename=clean_filename,
-                topic=topic.strip(),
-                chosen_length=chosen_length.strip(),
-                raw_title=raw_title.strip(),
-                description=description.strip(),
-                raw_tags=raw_tags.strip(),
-                ig_caption=ig_caption.strip(),
-                fb_caption=fb_caption.strip(),
+                continue
+            ready_rows.append(
+                ReadyRow(
+                    row_number=row_number,
+                    date=date_val.strip(),
+                    filename=clean_filename,
+                    topic=topic.strip(),
+                    chosen_length=chosen_length.strip(),
+                    raw_title=raw_title.strip(),
+                    description=description.strip(),
+                    raw_tags=raw_tags.strip(),
+                    ig_caption=ig_caption.strip(),
+                    fb_caption=fb_caption.strip(),
+                )
             )
 
-    return None
+    return ready_rows
+
+
+def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
+    rows = find_ready_rows(sheets, spreadsheet_id)
+    return rows[0] if rows else None
 
 
 def list_folder_files(drive: Any, folder_id: str) -> list[dict[str, Any]]:
@@ -491,7 +551,10 @@ def list_folder_files(drive: Any, folder_id: str) -> list[dict[str, Any]]:
                 q=query,
                 pageSize=1000,
                 pageToken=page_token,
-                fields="nextPageToken, files(id, name, mimeType, size, parents)",
+                fields=(
+                    "nextPageToken, "
+                    "files(id, name, mimeType, size, parents, createdTime, modifiedTime)"
+                ),
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
             )
@@ -519,10 +582,14 @@ def _matches_video_stem(candidate_stem: str, target_stem: str) -> bool:
     return False
 
 
+def _alnum_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
 def match_video_and_thumbnails(
     folder_files: list[dict[str, Any]], requested_filename: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Finds the matching .mp4 and all matching .png/.jpg thumbnails in QUEUE_FOLDER_ID."""
+    """Finds the matching .mp4 and all matching thumbnails in QUEUE_FOLDER_ID (with fuzzy tolerance)."""
     if requested_filename.lower().endswith(".mp4"):
         video_stem = requested_filename[:-4]
         expected_mp4_name = requested_filename
@@ -538,6 +605,27 @@ def match_video_and_thumbnails(
     ]
 
     if not matching_videos:
+        # Fuzzy fallback 1: ignore hyphens/underscores/spaces differences
+        target_alnum = _alnum_key(video_stem)
+        if target_alnum:
+            matching_videos = [
+                f for f in mp4_files if _alnum_key(f.get("name", "")[:-4]) == target_alnum
+            ]
+
+    if not matching_videos:
+        # Fuzzy fallback 2: unique YYYY-MM-DD_shortN / YYYY-MM-DD_long prefix in QUEUE_FOLDER_ID
+        slot_match = re.match(
+            r"^(\d{4}-\d{2}-\d{2}_(?:short\d+|long\d*))", video_stem, re.IGNORECASE
+        )
+        if slot_match:
+            slot_prefix = slot_match.group(1).lower()
+            prefix_matches = [
+                f for f in mp4_files if f.get("name", "").lower().startswith(slot_prefix)
+            ]
+            if len(prefix_matches) == 1:
+                matching_videos = prefix_matches
+
+    if not matching_videos:
         available_mp4s = ", ".join(sorted(f.get("name", "") for f in mp4_files)) or "<none>"
         raise FileNotFoundError(
             f"Could not find '{expected_mp4_name}' in QUEUE_FOLDER_ID. "
@@ -545,11 +633,14 @@ def match_video_and_thumbnails(
         )
 
     video_file = matching_videos[0]
+    actual_video_stem = video_file["name"][:-4]
+    candidate_stems = list(dict.fromkeys([actual_video_stem, video_stem]))
 
     other_longer_stems = [
         f["name"][:-4]
         for f in mp4_files
-        if f["id"] != video_file["id"] and len(f["name"][:-4]) > len(video_stem)
+        if f["id"] != video_file["id"]
+        and len(f["name"][:-4]) > min(len(s) for s in candidate_stems)
     ]
 
     matching_thumbnails: list[dict[str, Any]] = []
@@ -559,7 +650,7 @@ def match_video_and_thumbnails(
         if ext not in THUMBNAIL_EXTENSIONS:
             continue
         thumb_stem = name[: -len(ext)]
-        if not _matches_video_stem(thumb_stem, video_stem):
+        if not any(_matches_video_stem(thumb_stem, s) for s in candidate_stems):
             continue
         if any(_matches_video_stem(thumb_stem, other) for other in other_longer_stems):
             continue
@@ -593,12 +684,89 @@ def match_video_and_thumbnails(
 
     matching_thumbnails.sort(
         key=lambda f: (
-            0 if Path(f["name"]).stem.lower() == video_stem.lower() else 1,
+            0 if Path(f["name"]).stem.lower() == actual_video_stem.lower() else 1,
             _natural_sort_key(f["name"]),
         )
     )
 
     return video_file, matching_thumbnails
+
+
+def _drive_file_age_minutes(file_meta: dict[str, Any], now_utc: datetime) -> float | None:
+    raw_ts = (file_meta.get("modifiedTime") or file_meta.get("createdTime") or "").strip()
+    if not raw_ts:
+        return None
+    try:
+        cleaned = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (now_utc - dt.astimezone(timezone.utc)).total_seconds() / 60.0)
+    except ValueError:
+        return None
+
+
+def select_next_uploadable_candidate(
+    ready_rows: list[ReadyRow],
+    queue_files: list[dict[str, Any]],
+    now_utc: datetime | None = None,
+) -> tuple[ReadyRow, dict[str, Any], list[dict[str, Any]]] | None:
+    """Selects the first Ready row whose .mp4 has finished landing in Drive.
+
+    - Never crashes or blocks later Ready rows if an earlier row's .mp4 is still rendering.
+    - During daytime Short slots (14:55-22:24 PKT), prefers ready Shorts over same-day Long
+      documentaries (saving 16:9 Long for >=10:25 PM PKT unless no Short is ready or Long is overdue).
+    - Gives brand-new (<15m old) .mp4 files without a thumbnail a brief grace period on scheduled
+      runs so Gemini can finish uploading the companion _thumb image.
+    """
+    current_utc = now_utc or datetime.now(timezone.utc)
+    now_pkt = current_utc.astimezone(PKT_TZ)
+    cycle_date = (now_pkt - timedelta(days=1)).date() if now_pkt.hour < 5 else now_pkt.date()
+    is_scheduled = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() == "schedule"
+    in_daytime_short_window = (14 * 60 + 55) <= (now_pkt.hour * 60 + now_pkt.minute) < (22 * 60 + 25)
+
+    def _row_sort_priority(idx_and_row: tuple[int, ReadyRow]) -> tuple[int, int]:
+        idx, row = idx_and_row
+        row_date = _parse_row_date_pkt(row.date, row.filename)
+        is_overdue = row_date is not None and row_date < cycle_date
+        if is_overdue:
+            return (0, idx)
+        if in_daytime_short_window:
+            return (1 if is_short_video(row.chosen_length, row.filename) else 2, idx)
+        return (1, idx)
+
+    ordered_rows = [r for _, r in sorted(enumerate(ready_rows), key=_row_sort_priority)]
+
+    for row in ordered_rows:
+        try:
+            video_meta, matching_thumbs = match_video_and_thumbnails(queue_files, row.filename)
+        except FileNotFoundError:
+            log(
+                f"Row {row.row_number} ('{row.filename}'): marked Ready in Sheet, but .mp4 is not "
+                "in Drive yet (Gemini may still be rendering/uploading). Will retry on next tick."
+            )
+            continue
+
+        raw_size = video_meta.get("size")
+        if raw_size is not None and int(raw_size) < MIN_VALID_VIDEO_BYTES:
+            log(
+                f"Row {row.row_number} ('{video_meta['name']}'): Drive file is only {raw_size} bytes "
+                f"(< {MIN_VALID_VIDEO_BYTES} bytes, still uploading). Will retry on next tick."
+            )
+            continue
+
+        age_minutes = _drive_file_age_minutes(video_meta, current_utc)
+        if is_scheduled and not matching_thumbs and age_minutes is not None and age_minutes < THUMBNAIL_GRACE_MINUTES:
+            log(
+                f"Row {row.row_number} ('{video_meta['name']}'): .mp4 landed {age_minutes:.1f}m ago "
+                f"without a thumbnail yet; giving Gemini up to {THUMBNAIL_GRACE_MINUTES}m grace "
+                "period to finish uploading thumbnail."
+            )
+            continue
+
+        return row, video_meta, matching_thumbs
+
+    return None
 
 
 def download_drive_file(drive: Any, file_meta: dict[str, Any], destination: Path) -> None:
@@ -1178,12 +1346,28 @@ def main(argv: list[str] | None = None) -> int:
     verify_authenticated_channel(youtube)
     ensure_tracker_meta_headers(sheets, config.tracker_sheet_id, dry_run=False)
 
-    ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
-    if ready_row is None:
+    ready_rows = find_ready_rows(sheets, config.tracker_sheet_id)
+    if not ready_rows:
         log("No rows with Status == 'Ready' found in Tracker!A2:P. Nothing to upload.")
         return 0
 
-    if not should_proceed_for_scheduled_slot(sheets, youtube, config.tracker_sheet_id):
+    queue_files = list_folder_files(drive, config.queue_folder_id)
+    candidate = select_next_uploadable_candidate(ready_rows, queue_files)
+    if candidate is None:
+        log(
+            f"Found {len(ready_rows)} Ready row(s) in Tracker, but media files are still "
+            "rendering/uploading to Google Drive. Will auto-retry on the next 20m cron tick."
+        )
+        return 0
+
+    ready_row, video_meta, matching_thumbs = candidate
+
+    if not should_proceed_for_scheduled_slot(
+        sheets,
+        youtube,
+        config.tracker_sheet_id,
+        candidate_row=ready_row,
+    ):
         return 0
 
     is_short = is_short_video(ready_row.chosen_length, ready_row.filename)
@@ -1201,9 +1385,6 @@ def main(argv: list[str] | None = None) -> int:
 
     log(f"Prepared Title ({len(clean_title)} chars): {clean_title}")
     log(f"Prepared Tags ({len(tags)}): {', '.join(tags) if tags else '<none>'}")
-
-    queue_files = list_folder_files(drive, config.queue_folder_id)
-    video_meta, matching_thumbs = match_video_and_thumbnails(queue_files, ready_row.filename)
 
     log(
         f"Matched video '{video_meta['name']}' and "
