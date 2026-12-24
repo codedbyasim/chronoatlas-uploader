@@ -2,12 +2,14 @@ name: Daily CHRONOATLAS Upload
 
 on:
   schedule:
-    # Runs 4 times daily (PKT = UTC+5), offset +7m off :00/:30 to avoid GitHub cron queue drops:
-    - cron: '7 10 * * *'   # 3:07 PM PKT (Short 1)
-    - cron: '7 13 * * *'   # 6:07 PM PKT (Short 2)
-    - cron: '37 15 * * *'  # 8:37 PM PKT (Short 3)
-    - cron: '37 17 * * *'  # 10:37 PM PKT (Long Documentary)
+    # Multi-attempt ticks every 20m across 3:07 PM PKT – 1:47 AM PKT (10:07 – 20:47 UTC).
+    # uploader.py's PKT slot pacer enforces 1 upload per slot (3:00 PM, 6:00 PM, 8:30 PM, 10:30 PM PKT)
+    # while recovering within minutes if GitHub ever delays or drops a single cron tick.
+    - cron: '7,27,47 10-20 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: chronoatlas-daily-upload

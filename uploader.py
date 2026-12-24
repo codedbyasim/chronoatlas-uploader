@@ -33,7 +33,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +61,11 @@ THUMBNAIL_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 STEM_SEPARATORS = {"_", "-", " ", ".", "("}
 META_TRACKER_HEADERS = ["IG_Status", "FB_Status", "IG_Caption", "FB_Caption"]
 YOUTUBE_THUMB_MAX_BYTES = 1_900_000  # Safely under YouTube's strict 2 MB thumbnails.set limit
+PKT_TZ = timezone(timedelta(hours=5))
+MIN_SLOT_GAP_MINUTES = 40
+_YOUTUBE_URL_ID_RE = re.compile(
+    r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#\s)]*&)?v=|shorts/))([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 LOCAL_THUMB_PATH = BASE_DIR / "thumb.png"
@@ -303,6 +308,129 @@ def parse_tags(raw_tags: str, is_short: bool = False) -> list[str]:
         used_chars += tag_cost
 
     return tags
+
+
+def allowed_daily_slots_for_pkt(now_pkt: datetime) -> int:
+    """Returns target cumulative uploads allowed by the current PKT time of day.
+
+    Daily PKT schedule (cycle boundary anchored at 05:00 AM PKT):
+    - 05:00 - 14:54 PKT : 0 (pre-schedule)
+    - 14:55 - 17:54 PKT : 1 (3:00 PM PKT — Short 1)
+    - 17:55 - 20:24 PKT : 2 (6:00 PM PKT — Short 2)
+    - 20:25 - 22:24 PKT : 3 (8:30 PM PKT — Short 3)
+    - 22:25 - 04:59 PKT : 99 (10:30 PM PKT — Long Documentary + late-night catch-up)
+    """
+    minutes_of_day = now_pkt.hour * 60 + now_pkt.minute
+    if minutes_of_day < 5 * 60 or minutes_of_day >= 22 * 60 + 25:
+        return 99
+    if minutes_of_day < 14 * 60 + 55:
+        return 0
+    if minutes_of_day < 17 * 60 + 55:
+        return 1
+    if minutes_of_day < 20 * 60 + 25:
+        return 2
+    return 3
+
+
+def _current_pkt_cycle_start_utc(now_pkt: datetime) -> datetime:
+    cycle_date = (now_pkt - timedelta(days=1)).date() if now_pkt.hour < 5 else now_pkt.date()
+    return datetime(
+        cycle_date.year, cycle_date.month, cycle_date.day, 5, 0, tzinfo=PKT_TZ
+    ).astimezone(timezone.utc)
+
+
+def _fetch_recent_tracker_publish_times(
+    sheets: Any,
+    youtube: Any,
+    spreadsheet_id: str,
+) -> list[datetime]:
+    """Returns UTC publish timestamps of the most recent <=50 uploaded videos in Tracker!H2:H."""
+    resp = (
+        sheets.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range="Tracker!H2:H")
+        .execute(num_retries=3)
+    )
+    video_ids: list[str] = []
+    for row in resp.get("values", []):
+        if not row:
+            continue
+        match = _YOUTUBE_URL_ID_RE.search(str(row[0]))
+        if match:
+            video_ids.append(match.group(1))
+
+    recent_unique_ids = list(dict.fromkeys(reversed(video_ids)))[:50]
+    if not recent_unique_ids:
+        return []
+
+    yt_resp = (
+        youtube.videos()
+        .list(part="snippet", id=",".join(recent_unique_ids), maxResults=50)
+        .execute(num_retries=3)
+    )
+    published_times: list[datetime] = []
+    for item in yt_resp.get("items", []):
+        raw_pub = item.get("snippet", {}).get("publishedAt", "").strip()
+        if not raw_pub:
+            continue
+        if raw_pub.endswith("Z"):
+            raw_pub = raw_pub[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw_pub)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        published_times.append(dt.astimezone(timezone.utc))
+
+    return published_times
+
+
+def should_proceed_for_scheduled_slot(
+    sheets: Any,
+    youtube: Any,
+    spreadsheet_id: str,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Enforces PKT 4-slot pacing across multi-retry GitHub cron ticks (skipped on manual runs)."""
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip().lower() != "schedule":
+        return True
+
+    current_utc = now_utc or datetime.now(timezone.utc)
+    now_pkt = current_utc.astimezone(PKT_TZ)
+    allowed_slots = allowed_daily_slots_for_pkt(now_pkt)
+
+    if allowed_slots <= 0:
+        log(
+            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): before 14:55 PKT daily window; "
+            "skipping tick."
+        )
+        return False
+
+    cycle_start_utc = _current_pkt_cycle_start_utc(now_pkt)
+    pub_times = _fetch_recent_tracker_publish_times(sheets, youtube, spreadsheet_id)
+    cycle_uploads = [t for t in pub_times if t >= cycle_start_utc]
+
+    if len(cycle_uploads) >= allowed_slots:
+        log(
+            f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(cycle_uploads)}/{allowed_slots} "
+            "video(s) already published for today's PKT window. Waiting for next slot."
+        )
+        return False
+
+    if pub_times:
+        latest_utc = max(pub_times)
+        elapsed_minutes = (current_utc - latest_utc).total_seconds() / 60.0
+        if elapsed_minutes < MIN_SLOT_GAP_MINUTES:
+            log(
+                f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): last Tracker upload was "
+                f"{elapsed_minutes:.1f}m ago (< {MIN_SLOT_GAP_MINUTES}m spacing). Waiting for next tick."
+            )
+            return False
+
+    slot_label = "unlimited/catch-up" if allowed_slots >= 99 else str(allowed_slots)
+    log(
+        f"Schedule pacer ({now_pkt:%Y-%m-%d %H:%M PKT}): {len(cycle_uploads)}/{slot_label} "
+        "published today — slot is open, proceeding with upload!"
+    )
+    return True
 
 
 def find_first_ready_row(sheets: Any, spreadsheet_id: str) -> ReadyRow | None:
@@ -1052,7 +1180,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
     if ready_row is None:
-        log("No rows with Status == 'Ready' found in Tracker!A2:H. Nothing to upload.")
+        log("No rows with Status == 'Ready' found in Tracker!A2:P. Nothing to upload.")
+        return 0
+
+    if not should_proceed_for_scheduled_slot(sheets, youtube, config.tracker_sheet_id):
         return 0
 
     is_short = is_short_video(ready_row.chosen_length, ready_row.filename)

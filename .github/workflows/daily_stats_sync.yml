@@ -2,9 +2,12 @@ name: Daily CHRONOATLAS Stats Sync
 
 on:
   schedule:
-    # Runs daily at 08:07 UTC (1:07 PM PKT / UTC+5), offset +7m off :00 to avoid GitHub cron drops
-    - cron: '7 8 * * *'
+    # Primary 1:07 PM PKT (08:07 UTC) + backup 1:37 PM PKT (08:37 UTC) before Gemini's 2:00 PM PKT run
+    - cron: '7,37 8 * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: chronoatlas-daily-stats-sync
