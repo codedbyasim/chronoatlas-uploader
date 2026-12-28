@@ -265,6 +265,11 @@ def is_short_video(chosen_length: str, filename: str) -> bool:
     return "short" in chosen_length.lower() or "short" in filename.lower()
 
 
+def allow_long_videos() -> bool:
+    """Long video posting is disabled by default (Shorts only). Set ALLOW_LONG_VIDEOS=true to re-enable."""
+    return os.environ.get("ALLOW_LONG_VIDEOS", "false").strip().lower() in {"1", "true", "yes"}
+
+
 def sanitize_description(raw_description: str, is_short: bool = False) -> str:
     """Sanitizes description for YouTube Data API v3 (no raw '<'/'>', max 5000 chars)."""
     cleaned = raw_description.replace("<", "‹").replace(">", "›").strip()
@@ -323,11 +328,11 @@ def allowed_daily_slots_for_pkt(now_pkt: datetime) -> int:
     - 14:55 - 17:54 PKT : 1 (3:00 PM PKT — Short 1)
     - 17:55 - 20:24 PKT : 2 (6:00 PM PKT — Short 2)
     - 20:25 - 22:24 PKT : 3 (8:30 PM PKT — Short 3)
-    - 22:25 - 04:59 PKT : 99 (10:30 PM PKT — Long Documentary + late-night catch-up)
+    - 22:25 - 04:59 PKT : 3 (Shorts-only late-night catch-up) or 99 if ALLOW_LONG_VIDEOS=true
     """
     minutes_of_day = now_pkt.hour * 60 + now_pkt.minute
     if minutes_of_day < 5 * 60 or minutes_of_day >= 22 * 60 + 25:
-        return 99
+        return 99 if allow_long_videos() else 3
     if minutes_of_day < 14 * 60 + 55:
         return 0
     if minutes_of_day < 17 * 60 + 55:
@@ -767,6 +772,19 @@ def select_next_uploadable_candidate(
         if in_daytime_short_window:
             return (1 if is_short_video(row.chosen_length, row.filename) else 2, idx)
         return (1, idx)
+
+    long_enabled = allow_long_videos()
+    if not long_enabled:
+        eligible_rows: list[ReadyRow] = []
+        for row in ready_rows:
+            if not is_short_video(row.chosen_length, row.filename):
+                log(
+                    f"Skipping Tracker row {row.row_number} ('{row.filename}') [LONG]: "
+                    "Long video posting is disabled."
+                )
+                continue
+            eligible_rows.append(row)
+        ready_rows = eligible_rows
 
     ordered_rows = [r for _, r in sorted(enumerate(ready_rows), key=_row_sort_priority)]
 
@@ -1329,10 +1347,20 @@ def run_dry_run(
     )
 
     ensure_tracker_meta_headers(sheets, config.tracker_sheet_id, dry_run=True)
+    long_enabled = allow_long_videos()
+    log(
+        f"Long Video Posting          : "
+        f"{'ENABLED' if long_enabled else 'DISABLED (Shorts only)'}"
+    )
     ready_row = find_first_ready_row(sheets, config.tracker_sheet_id)
     if ready_row:
         short_flag = is_short_video(ready_row.chosen_length, ready_row.filename)
-        platforms = "YouTube + Instagram Reels + Facebook Reels" if short_flag else "YouTube only (16:9 Long)"
+        if short_flag:
+            platforms = "YouTube + Instagram Reels + Facebook Reels"
+        elif long_enabled:
+            platforms = "YouTube only (16:9 Long)"
+        else:
+            platforms = "Skipped (Long video posting disabled)"
         log(
             f"Next Ready Row Preview      : Row {ready_row.row_number} "
             f"('{ready_row.filename}' -> {platforms})"
@@ -1387,10 +1415,17 @@ def main(argv: list[str] | None = None) -> int:
     queue_files = list_folder_files(drive, config.queue_folder_id)
     candidate = select_next_uploadable_candidate(ready_rows, queue_files)
     if candidate is None:
-        log(
-            f"Found {len(ready_rows)} Ready row(s) in Tracker, but media files are still "
-            "rendering/uploading to Google Drive. Will auto-retry on the next 20m cron tick."
-        )
+        has_any_short = any(is_short_video(r.chosen_length, r.filename) for r in ready_rows)
+        if not allow_long_videos() and not has_any_short:
+            log(
+                f"Found {len(ready_rows)} Ready row(s) in Tracker, but all are Long videos "
+                "and Long video posting is disabled. Nothing to upload."
+            )
+        else:
+            log(
+                f"Found {len(ready_rows)} Ready row(s) in Tracker, but uploadable Short media files "
+                "are still rendering/uploading to Google Drive. Will auto-retry on the next 20m cron tick."
+            )
         return 0
 
     ready_row, video_meta, matching_thumbs = candidate
@@ -1404,6 +1439,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     is_short = is_short_video(ready_row.chosen_length, ready_row.filename)
+    if not is_short and not allow_long_videos():
+        log(
+            f"Skipping Tracker row {ready_row.row_number} ('{ready_row.filename}') [LONG]: "
+            "Long video posting is disabled."
+        )
+        return 0
     log(
         f"Selected Tracker row {ready_row.row_number} "
         f"[{'SHORT' if is_short else 'LONG'}]: "

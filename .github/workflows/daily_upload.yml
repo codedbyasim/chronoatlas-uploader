@@ -3,14 +3,12 @@ name: Daily CHRONOATLAS Upload
 on:
   schedule:
     # 24/7 round-the-clock check every 20 minutes (72 checks/day on Public repo = free/unlimited).
-    # uploader.py spaces on-time videos across 3:00 PM, 6:00 PM, 8:30 PM, and 10:30 PM PKT while
-    # automatically catching up late/overnight/morning Gemini renders and waiting gracefully if
-    # Gemini is still uploading an .mp4 or thumbnail to Google Drive.
+    # Shorts-only mode (3:00 PM, 6:00 PM, 8:30 PM PKT + catch-up for late Shorts; Long videos disabled).
     - cron: '9,29,49 * * * *'
   workflow_dispatch:
     inputs:
       respect_schedule:
-        description: 'Respect PKT 4-slot pacing (true for automated external triggers, false to upload immediately)'
+        description: 'Respect PKT 3-Short slot pacing (true for automated external triggers, false to upload immediately)'
         required: false
         default: 'false'
         type: boolean
